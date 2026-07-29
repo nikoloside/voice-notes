@@ -67,6 +67,9 @@ dir = "~/.local/share/voice-notes/sessions"
 capture_system = true
 # Keep the mixed/imported audio as audio.wav.
 keep_audio = true
+# Auto-stop a live recording after this many minutes of continuous silence
+# (0 disables). Frees the mic so macOS un-ducks the speakers.
+auto_stop_minutes = 15
 
 [summary]
 # auto = OpenAI-compatible server (openai_url, e.g. LM Studio) if configured
@@ -177,6 +180,7 @@ class VoiceNotesApp:
         self._model_error = ""
 
         self.recorder: MicRecorder | None = None
+        self._start_lock = threading.Lock()   # serialize start (racy double-clicks)
         self.notes_session = None
         self.import_sessions = {}
         self.notes_server = None
@@ -377,8 +381,14 @@ class VoiceNotesApp:
         return session.id if session else None
 
     def start_notes_session(self):
+        with self._start_lock:
+            return self._start_notes_session_locked()
+
+    def _start_notes_session_locked(self):
         if self.notes_session:
-            return None
+            # Double-click / racy re-click: reuse the recording in progress
+            # instead of spawning a duplicate session into the same folder.
+            return self.notes_session.id
         if not self._ready.is_set():
             return None
         if not self.ensure_recorder():
@@ -398,6 +408,11 @@ class VoiceNotesApp:
             min_chunk_sec=float(self.tcfg.get("live_min_chunk_seconds", 4.0)),
             max_chunk_sec=float(self.tcfg.get("live_max_chunk_seconds", 24.0)),
             language="auto" if self.language is None else self.language,
+            auto_stop_sec=float(rcfg.get("auto_stop_minutes", 15)) * 60,
+            # runs on the mixer thread — stop from a fresh thread to avoid
+            # joining the mixer from itself
+            on_auto_stop=lambda: threading.Thread(
+                target=self.stop_notes_session, daemon=True).start(),
         )
         self.notes_session = session
         self.recorder.tap = session.feed_mic
@@ -413,7 +428,11 @@ class VoiceNotesApp:
             return None
         self.notes_session = None
         if self.recorder:
-            self.recorder.tap = None
+            # Fully release the mic, not just the tap: while ANY app holds the
+            # built-in mic open, macOS ducks the speakers system-wide. The
+            # recorder is recreated on demand by ensure_recorder().
+            self.recorder.close()
+            self.recorder = None
         session.stop()
         print("[record] Stopped; generating transcript and summary...")
         return session

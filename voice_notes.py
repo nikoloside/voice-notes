@@ -936,8 +936,11 @@ class NotesSession:
                  keep_audio: bool = True, on_done=None,
                  min_chunk_sec: float | None = None,
                  max_chunk_sec: float | None = None,
-                 language: str = "zh"):
+                 language: str = "zh",
+                 auto_stop_sec: float = 0.0, on_auto_stop=None):
         self.id = datetime.now().strftime("%Y%m%d-%H%M%S")
+        while (base_dir / self.id).exists():   # same-second collision guard
+            self.id += "0"
         self.dir = base_dir / self.id
         self.dir.mkdir(parents=True, exist_ok=True)
         self.sample_rate = sample_rate
@@ -974,6 +977,12 @@ class NotesSession:
         self._chunk: list[np.ndarray] = []
         self._chunk_len = 0
         self._chunk_start = 0        # sample offset of current chunk
+        self._chunk_mic_e = 0.0      # per-chunk energy split (speaker attr.)
+        self._chunk_sys_e = 0.0
+        self._quiet = 0.0            # continuous silence, survives chunk cuts
+        self.auto_stop_sec = float(auto_stop_sec or 0.0)
+        self.on_auto_stop = on_auto_stop
+        self._auto_stop_fired = False
         self._consumed = 0           # total mixed samples processed
         self._transcribed_until = 0.0
         self._silence = 0.0
@@ -1022,9 +1031,14 @@ class NotesSession:
             n = self._mic.available
         if n <= 0:
             return
-        mixed = self._mic.pull(n)
+        mic = self._mic.pull(n)
+        mixed = mic
         if self._sys_tap:
-            mixed = np.clip(mixed + self._sys.pull(n), -1.0, 1.0)
+            sysa = self._sys.pull(n)
+            # per-chunk energy per source -> cheap 我/对方 attribution
+            self._chunk_mic_e += float(np.sum(np.square(mic), dtype=np.float64))
+            self._chunk_sys_e += float(np.sum(np.square(sysa), dtype=np.float64))
+            mixed = np.clip(mic + sysa, -1.0, 1.0)
 
         if self._wav:
             try:
@@ -1038,6 +1052,21 @@ class NotesSession:
         sys_lvl = self._sys_tap.level if self._sys_tap else 0.0
         self.level = min(1.0, max(rms, sys_lvl) * 9.0)
         self._silence = self._silence + n / sr if rms < self.SILENCE_RMS else 0.0
+        # continuous quiet across chunk cuts -> optional auto-stop
+        if rms < self.SILENCE_RMS:
+            self._quiet += n / sr
+            if (self.auto_stop_sec and self.on_auto_stop
+                    and not self._auto_stop_fired
+                    and self._quiet >= self.auto_stop_sec):
+                self._auto_stop_fired = True
+                print(f"[notes] {int(self._quiet/60)} min of silence — "
+                      "auto-stopping the session.")
+                try:
+                    self.on_auto_stop()
+                except Exception:
+                    pass
+        else:
+            self._quiet = 0.0
 
         self._chunk.append(mixed)
         self._chunk_len += n
@@ -1055,14 +1084,23 @@ class NotesSession:
             return
         audio = np.concatenate(self._chunk)
         t0 = self._chunk_start / self.sample_rate
+        mic_e, sys_e = self._chunk_mic_e, self._chunk_sys_e
         self._chunk = []
         self._chunk_start = self._consumed
         self._chunk_len = 0
         self._silence = 0.0
+        self._chunk_mic_e = self._chunk_sys_e = 0.0
         # Skip chunks that are essentially silence.
         if float(np.sqrt(np.mean(np.square(audio)))) < self.SILENCE_RMS * 0.8:
             return
-        self._jobs.put((t0, audio))
+        # who spoke this chunk? (only meaningful with system audio running)
+        speaker = ""
+        if self.system_audio:
+            if mic_e > 4.0 * sys_e:
+                speaker = "me"
+            elif sys_e > 4.0 * mic_e:
+                speaker = "them"
+        self._jobs.put((t0, audio, speaker))
 
     # --- transcription / summary --- #
     def _worker(self):
@@ -1070,7 +1108,7 @@ class NotesSession:
             job = self._jobs.get()
             if job is None:
                 break
-            t0, audio = job
+            t0, audio, speaker = job
             try:
                 text = _call_transcribe(self.transcribe_fn, audio, self._context_text())
             except Exception as e:
@@ -1080,6 +1118,13 @@ class NotesSession:
                 self._transcribed_until,
                 t0 + len(audio) / self.sample_rate,
             )
+            if text and speaker:
+                lab = {"zh": {"me": "我", "them": "对方"},
+                       "ja": {"me": "私", "them": "相手"},
+                       "en": {"me": "Me", "them": "Them"}} \
+                    .get(self.language if self.language != "auto" else "zh",
+                         {"me": "Me", "them": "Them"})[speaker]
+                text = f"**{lab}**：{text}"
             if text:
                 with self._lock:
                     self._segments.append((t0, text))
