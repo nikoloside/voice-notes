@@ -606,7 +606,12 @@ class Summarizer:
         if not self.openai_url:
             return False
         try:
-            with urlrequest.urlopen(self.openai_url + "/models", timeout=3):
+            # hosted APIs (DeepSeek etc.) 401 on unauthenticated /models —
+            # send the key so the probe reflects real usability
+            req = urlrequest.Request(self.openai_url + "/models", headers=(
+                {"Authorization": f"Bearer {self.openai_api_key}"}
+                if self.openai_api_key else {}))
+            with urlrequest.urlopen(req, timeout=5):
                 return True
         except Exception:
             return False
@@ -2009,6 +2014,7 @@ const I18N={
   start:'● 开始录音',stop:'■ 停止录音',addAudio:'添加音频',upload:'⬆ 上传音频',
   memos:'🎤 语音备忘录',langTitle:'转写语言；Auto 每段自动识别',
   delConfirm:'确认删除?',deleting:'删除中…',delTitle:'删除',imported:'已导入 · 打开',
+  renTitle:'改名',renPrompt:'新的名字：',renFail:'改名失败',
   import:'导入',importing:'导入中…',noSessions:'还没有记录。开始录音、上传或导入语音备忘录。',
   loadingMemos:'正在加载语音备忘录…',noMemos:'没有找到语音备忘录。',uploading:'正在上传',
   uploadFail:'上传失败',couldNotStart:'无法开始',importFail:'导入失败',delFail:'删除失败',
@@ -2021,6 +2027,7 @@ const I18N={
   start:'● 録音開始',stop:'■ 録音停止',addAudio:'音声を追加',upload:'⬆ アップロード',
   memos:'🎤 ボイスメモ',langTitle:'文字起こし言語；Auto は自動判定',
   delConfirm:'削除しますか?',deleting:'削除中…',delTitle:'削除',imported:'取り込み済み · 開く',
+  renTitle:'名前を変更',renPrompt:'新しい名前：',renFail:'変更に失敗',
   import:'取り込む',importing:'取り込み中…',noSessions:'まだ記録がありません。録音・アップロード・ボイスメモから。',
   loadingMemos:'ボイスメモを読み込み中…',noMemos:'ボイスメモが見つかりません。',uploading:'アップロード中',
   uploadFail:'アップロード失敗',couldNotStart:'開始できません',importFail:'取り込み失敗',delFail:'削除に失敗',
@@ -2033,6 +2040,7 @@ const I18N={
   start:'● Start recording',stop:'■ Stop recording',addAudio:'Add audio',upload:'⬆ Upload audio',
   memos:'🎤 Voice Memos',langTitle:'Transcription language; Auto detects each chunk',
   delConfirm:'Delete?',deleting:'Deleting…',delTitle:'Delete',imported:'Imported · Open',
+  renTitle:'Rename',renPrompt:'New name:',renFail:'Rename failed',
   import:'Import',importing:'Importing…',noSessions:'No sessions yet. Record, upload, or import a Voice Memo.',
   loadingMemos:'Loading Voice Memos…',noMemos:'No Voice Memos found.',uploading:'Uploading',
   uploadFail:'upload failed',couldNotStart:'could not start',importFail:'import failed',delFail:'delete failed',
@@ -2117,6 +2125,7 @@ async function refresh(){
       <div><b>${icon}${esc(s.title)}</b><div class=mut>${s.started.replace('T',' ')} · ${s.duration}</div></div>
       <div style="display:flex;align-items:center;gap:4px">
         <span class="pill ${cls}"><span class=dot></span>${lab}</span>
+        <span class=del onclick="ren(event,'${s.id}',this)" title="${t('renTitle')}" data-title="${esc(s.title)}">✏️</span>
         <span class=del onclick="del(event,'${s.id}')" title="${t('delTitle')}">🗑</span>
       </div></div>${progress(s)}</a>`;
   }).join('')||`<div class="card mut">${t('noSessions')}</div>`;
@@ -2125,6 +2134,17 @@ async function toggle(){
   if(live){await fetch('/api/stop',{method:'POST'});refresh();}
   else{const r=await fetch('/api/start?language='+lang(),{method:'POST'});const d=await r.json();
     if(d.id)location='/s/'+d.id; else alert(d.error||t('couldNotStart'));}
+}
+async function ren(ev,id,el){
+  ev.preventDefault();ev.stopPropagation();
+  const cur=el.dataset.title||'';
+  const name=prompt(t('renPrompt'),cur);
+  if(!name||!name.trim()||name.trim()===cur)return;
+  const r=await fetch('/api/rename',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({id,title:name.trim()})});
+  const j=await r.json();
+  if(j.ok){refresh();} else alert(j.error||t('renFail'));
 }
 async function del(ev,id){
   ev.preventDefault();ev.stopPropagation();
@@ -2419,6 +2439,41 @@ class NotesServer:
         if language and hasattr(self.controller, "set_language"):
             self.controller.set_language(language)
 
+    def _rename_session(self, sid: str, title: str) -> dict:
+        """Rename a finished session: meta.json title + summary.md heading.
+        Live recordings recompute their title, so rename after they finish."""
+        if not isinstance(sid, str) or not _ID_RE.match(sid):
+            return {"error": "bad session id"}
+        title = str(title or "").strip()[:80]
+        if not title:
+            return {"error": "empty title"}
+        active = self.controller.active()
+        if active and getattr(active, "id", None) == sid \
+                and getattr(active, "status", "") != "done":
+            return {"error": "会话还在进行中，完成后再改名"}
+        target = (self.base_dir / sid).resolve()
+        if target.parent != self.base_dir.resolve() or not target.is_dir():
+            return {"error": "session not found"}
+        try:
+            meta_p = target / "meta.json"
+            meta = json.loads(meta_p.read_text())
+            old = meta.get("title", "")
+            meta["title"] = title
+            meta_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+            for name in ("summary.md", "notes.md"):
+                p = target / name
+                if p.exists():
+                    lines = p.read_text().splitlines(keepends=True)
+                    if lines and lines[0].startswith("# "):
+                        first = lines[0]
+                        lines[0] = (first.replace(old, title, 1)
+                                    if old and old in first
+                                    else f"# {title}\n")
+                        p.write_text("".join(lines))
+        except Exception as e:
+            return {"error": f"改名失败: {e}"}
+        return {"ok": True, "title": title}
+
     def _delete_session(self, sid: str) -> dict:
         """Permanently remove a session folder. Refuses a live recording."""
         if not isinstance(sid, str) or not _ID_RE.match(sid):
@@ -2524,6 +2579,10 @@ class NotesServer:
                 if parts == ["api", "delete"]:
                     return self._json(
                         server._delete_session(self._body_json().get("id")))
+                if parts == ["api", "rename"]:
+                    b = self._body_json()
+                    return self._json(server._rename_session(
+                        b.get("id"), b.get("title")))
                 if parts == ["api", "upload"]:
                     qs = parse_qs(url.query)
                     name = (qs.get("name") or ["upload"])[0]
