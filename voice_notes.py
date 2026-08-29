@@ -694,10 +694,19 @@ class Summarizer:
 
     def _summarize_chunk(self, text: str, depth: int = 0) -> str:
         """Summarize one transcript block; if the server rejects it for being
-        too long (HTTP 400 context overflow), split in half and merge."""
+        too long (HTTP 400 context overflow), split in half and merge.
+        A 400 can also be a transient server hiccup, so the identical request
+        is retried once before treating it as an overflow."""
+        prompt = _FULL_SUMMARY_PROMPT.format(transcript=text)
         try:
-            return self._generate(
-                _FULL_SUMMARY_PROMPT.format(transcript=text), num_ctx=16384)
+            try:
+                return self._generate(prompt, num_ctx=16384)
+            except Exception as first:
+                if "400" not in str(first):
+                    raise
+                time.sleep(3)
+                print("[notes] HTTP 400, retrying once before splitting")
+                return self._generate(prompt, num_ctx=16384)
         except Exception as e:
             too_long = "400" in str(e) or "context" in str(e).lower()
             if not (too_long and depth < 4 and len(text) > self._MIN_BLOCK_CHARS):
@@ -711,8 +720,23 @@ class Summarizer:
             got = [p for p in (a, b) if p]
             if len(got) <= 1:
                 return got[0] if got else ""
+            return self._merge_parts(got)
+
+    def _merge_parts(self, parts: list[str], depth: int = 0) -> str:
+        """Merge part-summaries into one; on context overflow (HTTP 400),
+        merge hierarchically in halves instead of all at once."""
+        try:
             return self._generate(
-                _MERGE_PROMPT.format(parts="\n\n".join(got)), num_ctx=16384)
+                _MERGE_PROMPT.format(parts="\n\n".join(parts)), num_ctx=32768)
+        except Exception as e:
+            too_long = "400" in str(e) or "context" in str(e).lower()
+            if not too_long or len(parts) <= 2 or depth >= 4:
+                raise
+            print(f"[notes] merge too long ({len(parts)} parts), merging in halves")
+            mid = len(parts) // 2
+            a = self._merge_parts(parts[:mid], depth + 1)
+            b = self._merge_parts(parts[mid:], depth + 1)
+            return self._merge_parts([a, b], depth + 1)
 
     def full_summary(self, transcript: str) -> str:
         """Layer 2: one detailed summary of the WHOLE transcript.
@@ -744,8 +768,7 @@ class Summarizer:
             return ""
         if len(parts) == 1:
             return parts[0].split("\n", 1)[-1]
-        return self._generate(
-            _MERGE_PROMPT.format(parts="\n\n".join(parts)), num_ctx=32768)
+        return self._merge_parts(parts)
 
     def one_page(self, full_summary: str) -> str:
         """Layer 3: condense the Layer 2 full summary into one page."""
@@ -810,6 +833,7 @@ class Summarizer:
         return "\n".join(md)
 
     def summarize(self, transcript: str) -> str:
+        transcript = collapse_repeats(transcript)
         if self.available():
             try:
                 out = self._generate(
@@ -821,6 +845,24 @@ class Summarizer:
                 print(f"[notes] LLM summarization failed ({e}); "
                       f"using built-in fallback.")
         return self._builtin(transcript)
+
+
+def collapse_repeats(text: str, max_run: int = 4) -> str:
+    """Collapse Whisper's repetition loops before summarizing.
+
+    On silence or noise the model sometimes emits the same character or short
+    phrase hundreds of times ("呃呃呃呃..."). Left alone it dominates both the
+    LLM's context and the extractive fallback's sentence ranking, so the notes
+    end up being mostly filler. The raw transcript on disk is never touched --
+    this only cleans the copy handed to the summarizer.
+    """
+    if not text:
+        return text
+    # 1) the same character repeated many times in a row
+    text = re.sub(r"(.)\1{%d,}" % max_run, lambda m: m.group(1) * max_run, text)
+    # 2) the same 2-8 character phrase repeated many times in a row
+    text = re.sub(r"(.{2,8}?)\1{%d,}" % max_run, lambda m: m.group(1) * 2, text)
+    return text
 
 
 def _clean_md_headings(text: str) -> str:
@@ -836,6 +878,7 @@ def _layered_summaries(summarizer: Summarizer, transcript: str) -> tuple[str, st
     transcript. Returns ("", "") when no LLM backend is available."""
     if not summarizer.available():
         return "", ""
+    transcript = collapse_repeats(transcript)
     try:
         layer2 = _clean_md_headings(summarizer.full_summary(transcript))
         layer3 = _clean_md_headings(summarizer.one_page(layer2)) if layer2 else ""
@@ -882,19 +925,36 @@ def build_entity_aliases(base_dir: Path, summarizer: Summarizer) -> dict:
     pairs = entity_names_by_type(base_dir)
     if len(pairs) < 3:
         return {}
-    listing = "\n".join(f"- {name} ({etype})" for name, etype in pairs)
-    raw = summarizer._generate(
-        _ALIASES_PROMPT.format(names=listing), num_ctx=16384)
-    # tolerant JSON extraction (fences / surrounding prose)
-    text = raw.strip()
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.MULTILINE)
-    s, e = text.find("{"), text.rfind("}")
-    if s < 0 or e <= s:
-        return {}
-    try:
-        obj = json.loads(text[s:e + 1])
-    except Exception:
-        return {}
+
+    def _cluster_groups(subset: list, depth: int = 0) -> list:
+        """One clustering call; on context overflow (HTTP 400) split the name
+        list in halves and combine the groups (cross-half aliases are missed,
+        which beats failing outright)."""
+        listing = "\n".join(f"- {name} ({etype})" for name, etype in subset)
+        try:
+            raw = summarizer._generate(
+                _ALIASES_PROMPT.format(names=listing), num_ctx=16384)
+        except Exception as e:
+            too_long = "400" in str(e) or "context" in str(e).lower()
+            if not (too_long and depth < 3 and len(subset) >= 6):
+                raise
+            print(f"[notes] alias listing too long ({len(subset)} names), "
+                  "clustering in halves")
+            mid = len(subset) // 2
+            return (_cluster_groups(subset[:mid], depth + 1)
+                    + _cluster_groups(subset[mid:], depth + 1))
+        # tolerant JSON extraction (fences / surrounding prose)
+        text = raw.strip()
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.MULTILINE)
+        s, e = text.find("{"), text.rfind("}")
+        if s < 0 or e <= s:
+            return []
+        try:
+            return json.loads(text[s:e + 1]).get("groups", []) or []
+        except Exception:
+            return []
+
+    obj = {"groups": _cluster_groups(pairs)}
     type_of = {name: etype for name, etype in pairs}
     valid = set(type_of)
     alias_map: dict[str, str] = {}
@@ -1872,11 +1932,18 @@ def _running_notes_md(title: str, segments: list[tuple[float, str]], status: str
     if error:
         lines += [f"> {error}", ""]
 
-    lines += ["## Layer 1 · " + strings['layer1']]
-    if segments:
-        lines += [f"- **[{_fmt_ts(t)}]** {text}" for t, text in segments]
+    # Layers are ordered most-condensed first: 3 (one page) -> 2 (full
+    # summary) -> 1 (raw chunks), so the page opens on the digest.
+    lines += ["## Layer 3 · " + strings['layer3']]
+    if llm_final:
+        lines.append(llm_final)
+    elif status == "summarizing":
+        lines.append(strings['summarizing_l3'])
+    elif status not in ("done", "error"):
+        lines.append(strings['wait_l3'])
     else:
-        lines += [strings['wait_first']]
+        sections = _sections_from_segments(segments)
+        lines += _final_note_from_sections(_section_notes(sections), status, language)
 
     lines += ["", "## Layer 2 · " + strings['layer2']]
     if llm_layer2:
@@ -1901,16 +1968,11 @@ def _running_notes_md(title: str, segments: list[tuple[float, str]], status: str
         else:
             lines.append(strings['empty'])
 
-    lines += ["", "## Layer 3 · " + strings['layer3']]
-    if llm_final:
-        lines.append(llm_final)
-    elif status == "summarizing":
-        lines.append(strings['summarizing_l3'])
-    elif status not in ("done", "error"):
-        lines.append(strings['wait_l3'])
+    lines += ["", "## Layer 1 · " + strings['layer1']]
+    if segments:
+        lines += [f"- **[{_fmt_ts(t)}]** {text}" for t, text in segments]
     else:
-        sections = _sections_from_segments(segments)
-        lines += _final_note_from_sections(_section_notes(sections), status, language)
+        lines += [strings['wait_first']]
     return "\n".join(lines) + "\n"
 
 
@@ -2213,9 +2275,9 @@ _SESSION_HTML = """<!doctype html><meta charset=utf-8>
  <div id=progress></div>
  <div class=card id=errcard style="display:none;color:var(--rec)"></div>
  <div class=pipeline>
-   <div id=st1 class=stage onclick="jump(1)"><b>Layer 1</b><span id=l1lab></span></div>
-   <div id=st2 class=stage onclick="jump(2)"><b>Layer 2</b><span id=l2lab></span></div>
    <div id=st3 class=stage onclick="jump(3)"><b>Layer 3</b><span id=l3lab></span></div>
+   <div id=st2 class=stage onclick="jump(2)"><b>Layer 2</b><span id=l2lab></span></div>
+   <div id=st1 class=stage onclick="jump(1)"><b>Layer 1</b><span id=l1lab></span></div>
  </div>
  <div class=card id=notescard style=display:none><div id=notes class=md></div>
   <div class=files style="margin-top:10px">
