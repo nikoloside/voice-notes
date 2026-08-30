@@ -30,7 +30,7 @@ import wave
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib import request as urlrequest
+from urllib import error as urlerror, request as urlrequest
 from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
@@ -656,8 +656,23 @@ class Summarizer:
         req = urlrequest.Request(
             self.openai_url + "/chat/completions", data=payload,
             headers=headers)
-        with urlrequest.urlopen(req, timeout=600) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urlrequest.urlopen(req, timeout=600) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urlerror.HTTPError as e:
+            # The server explains itself in the body ("model failed to load",
+            # "context overflow", ...). Without it a 400 gets misread as
+            # "prompt too long" and the caller splits the text for nothing.
+            detail = ""
+            try:
+                body = json.loads(e.read().decode("utf-8", "replace"))
+                detail = (body.get("error") or {}).get("message") or ""
+            except Exception:
+                pass
+            if detail:
+                raise urlerror.HTTPError(e.url, e.code, f"{e.reason}: {detail}",
+                                         e.headers, None) from None
+            raise
         text = (data.get("choices") or [{}])[0].get(
             "message", {}).get("content", "") or ""
         return _strip_think(text)
@@ -702,12 +717,14 @@ class Summarizer:
             try:
                 return self._generate(prompt, num_ctx=16384)
             except Exception as first:
-                if "400" not in str(first):
+                if "400" not in str(first) or _fatal_llm_error(first):
                     raise
                 time.sleep(3)
                 print("[notes] HTTP 400, retrying once before splitting")
                 return self._generate(prompt, num_ctx=16384)
         except Exception as e:
+            if _fatal_llm_error(e):
+                raise
             too_long = "400" in str(e) or "context" in str(e).lower()
             if not (too_long and depth < 4 and len(text) > self._MIN_BLOCK_CHARS):
                 raise
@@ -863,6 +880,22 @@ def collapse_repeats(text: str, max_run: int = 4) -> str:
     # 2) the same 2-8 character phrase repeated many times in a row
     text = re.sub(r"(.{2,8}?)\1{%d,}" % max_run, lambda m: m.group(1) * 2, text)
     return text
+
+
+def _fatal_llm_error(e: Exception) -> bool:
+    """A 400 does not always mean "prompt too long".
+
+    LM Studio also answers 400 when the model cannot be loaded at all
+    (not enough memory, model missing). Splitting the text in half then
+    achieves nothing but minutes of retries and a misleading
+    "layered summarization failed" at the end, so stop immediately and let
+    the real message surface.
+    """
+    m = str(e).lower()
+    return any(k in m for k in (
+        "failed to load model", "insufficient system resources",
+        "model_not_found", "no models loaded", "unknown model",
+        "model unloaded", "unauthorized", "invalid api key"))
 
 
 def _clean_md_headings(text: str) -> str:
