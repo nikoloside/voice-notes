@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from voice_notes import (  # noqa: E402
     Summarizer, _layered_summaries, _summary_body, build_entities,
 )
+from rebuild_notes import rebuild_one  # noqa: E402
 
 BASE = Path.home() / ".local/share/voice-notes/sessions"
 CONFIG = Path.home() / ".config/voice-notes/config.toml"
@@ -87,6 +88,12 @@ for i, sd in enumerate(targets, 1):
     if old:
         (sd / f"summary.md.bak-{stamp}").write_text(old)
     (sd / "summary.md").write_text(head + _summary_body(layer2, layer3, language) + "\n")
+    # notes.md（三層ビュー）も必ず作り直す。summary.md だけ直すと、
+    # 画面上は古い Layer 2/3 のままで「何も変わっていない」ように見える。
+    try:
+        print(f"    {rebuild_one(sd)}", flush=True)
+    except Exception as e:
+        print(f"    notes.md rebuild failed ({e})", flush=True)
     try:
         build_entities(sd, summarizer, force=True)
     except Exception as e:
