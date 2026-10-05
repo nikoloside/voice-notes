@@ -2106,7 +2106,7 @@ _I18N_JS = """
 const LANGS=[['zh','中文'],['ja','日本語'],['en','English']];
 const I18N={
  zh:{tagline:'录音 / 导入 → 转写 → 全文总结 → 一页纸',graph:'🕸️ 知识图谱',
-  start:'● 开始录音',stop:'■ 停止录音',addAudio:'添加音频',upload:'⬆ 上传音频',
+  start:'● 开始录音',stop:'■ 停止录音',stopping:'■ 正在停止…',addAudio:'添加音频',upload:'⬆ 上传音频',
   memos:'🎤 语音备忘录',langTitle:'转写语言；Auto 每段自动识别',
   delConfirm:'确认删除?',deleting:'删除中…',delTitle:'删除',imported:'已导入 · 打开',
   renTitle:'改名',renPrompt:'新的名字：',renFail:'改名失败',
@@ -2119,7 +2119,7 @@ const I18N={
   st_recording:'录音中',st_transcribing:'转写中…',st_summarizing:'总结中…',st_done:'完成',st_error:'错误',
   src_uploaded:'上传',src_memo:'语音备忘录',src_micspk:'麦克风 + 扬声器',src_mic:'麦克风',preparing:'正在准备音频…'},
  ja:{tagline:'録音 / 取り込み → 文字起こし → 全文要約 → 1ページ',graph:'🕸️ ナレッジグラフ',
-  start:'● 録音開始',stop:'■ 録音停止',addAudio:'音声を追加',upload:'⬆ アップロード',
+  start:'● 録音開始',stop:'■ 録音停止',stopping:'■ 停止しています…',addAudio:'音声を追加',upload:'⬆ アップロード',
   memos:'🎤 ボイスメモ',langTitle:'文字起こし言語；Auto は自動判定',
   delConfirm:'削除しますか?',deleting:'削除中…',delTitle:'削除',imported:'取り込み済み · 開く',
   renTitle:'名前を変更',renPrompt:'新しい名前：',renFail:'変更に失敗',
@@ -2132,7 +2132,7 @@ const I18N={
   st_recording:'録音中',st_transcribing:'文字起こし中…',st_summarizing:'要約中…',st_done:'完了',st_error:'エラー',
   src_uploaded:'アップロード',src_memo:'ボイスメモ',src_micspk:'マイク + スピーカー',src_mic:'マイク',preparing:'音声を準備中…'},
  en:{tagline:'Record / import → transcript → full summary → one page',graph:'🕸️ Knowledge graph',
-  start:'● Start recording',stop:'■ Stop recording',addAudio:'Add audio',upload:'⬆ Upload audio',
+  start:'● Start recording',stop:'■ Stop recording',stopping:'■ Stopping…',addAudio:'Add audio',upload:'⬆ Upload audio',
   memos:'🎤 Voice Memos',langTitle:'Transcription language; Auto detects each chunk',
   delConfirm:'Delete?',deleting:'Deleting…',delTitle:'Delete',imported:'Imported · Open',
   renTitle:'Rename',renPrompt:'New name:',renFail:'Rename failed',
@@ -2226,7 +2226,13 @@ async function refresh(){
   }).join('')||`<div class="card mut">${t('noSessions')}</div>`;
 }
 async function toggle(){
-  if(live){await fetch('/api/stop',{method:'POST'});refresh();}
+  if(live){
+    // 押した瞬間に「停止中」にする。返事を待ってから変えると、
+    // 実際には受け付けているのに反応していないように見える。
+    btn.disabled=true;btn.textContent=t('stopping');
+    try{await fetch('/api/stop',{method:'POST'});}catch(_){}
+    btn.disabled=false;refresh();
+  }
   else{const r=await fetch('/api/start?language='+lang(),{method:'POST'});const d=await r.json();
     if(d.id)location='/s/'+d.id; else alert(d.error||t('couldNotStart'));}
 }
@@ -2301,7 +2307,7 @@ _SESSION_HTML = """<!doctype html><meta charset=utf-8>
    <div id=uilang style="margin-bottom:8px"></div>
    <div id=pill class=pill><span class=dot></span><span id=plabel>…</span></div><br>
    <button id=stop class=stop style="margin-top:8px;display:none"
-     onclick="fetch('/api/stop',{method:'POST'})"></button>
+     onclick="stopNow(this)"></button>
    <button id=resume class=b2 style="margin-top:8px;display:none"
      onclick="resumeImport()"></button>
   </div></div>
@@ -2390,7 +2396,16 @@ async function refresh(){
     document.getElementById('summary').innerHTML=md(d.summary);}
   setTimeout(refresh,(d.status==='done'||d.status==='error')?10000:1500);
 }
-async function resumeImport(){
+async /** 停止は押した瞬間に見た目を変える。サーバの返事を待ってから変えると、
+ *  受け付けているのに反応していないように見える（録音の後片付けは数秒かかる）。 */
+async function stopNow(btn){
+  btn.disabled=true;
+  btn.textContent=t('stopping')||'■ …';
+  try{ await fetch('/api/stop',{method:'POST'}); }catch(_){}
+  // 以後の表示は通常のポーリングに任せる（status が recording でなくなれば消える）
+}
+
+function resumeImport(){
   const r=await fetch('/api/resume',{method:'POST',
     headers:{'Content-Type':'application/json'},body:JSON.stringify({sid})});
   const d=await r.json();

@@ -427,13 +427,24 @@ class VoiceNotesApp:
         if not session:
             return None
         self.notes_session = None
-        if self.recorder:
+        # Tell the session to stop FIRST: it is just a flag, so the UI can flip
+        # out of "recording" immediately.
+        session.stop()
+
+        recorder, self.recorder = self.recorder, None
+        if recorder:
+            # Releasing the mic can block for a moment (CoreAudio tears the
+            # stream down). Doing it inline made /api/stop hang, so the button
+            # only reacted once teardown finished — it looked broken.
             # Fully release the mic, not just the tap: while ANY app holds the
             # built-in mic open, macOS ducks the speakers system-wide. The
             # recorder is recreated on demand by ensure_recorder().
-            self.recorder.close()
-            self.recorder = None
-        session.stop()
+            def _release():
+                try:
+                    recorder.close()
+                except Exception as e:
+                    print(f"[record] mic release failed: {e}")
+            threading.Thread(target=_release, daemon=True).start()
         print("[record] Stopped; generating transcript and summary...")
         return session
 
