@@ -32,3 +32,5 @@ notes.md
 summary.md
 summary.md.bak
 config.toml
+app/src-tauri/target/
+app/dist/
