@@ -2396,7 +2396,7 @@ async function refresh(){
     document.getElementById('summary').innerHTML=md(d.summary);}
   setTimeout(refresh,(d.status==='done'||d.status==='error')?10000:1500);
 }
-async /** 停止は押した瞬間に見た目を変える。サーバの返事を待ってから変えると、
+/** 停止は押した瞬間に見た目を変える。サーバの返事を待ってから変えると、
  *  受け付けているのに反応していないように見える（録音の後片付けは数秒かかる）。 */
 async function stopNow(btn){
   btn.disabled=true;
@@ -2405,7 +2405,12 @@ async function stopNow(btn){
   // 以後の表示は通常のポーリングに任せる（status が recording でなくなれば消える）
 }
 
-function resumeImport(){
+/** 取り込みの続きから再開する。
+ *  **async を落とすと、この 1 行でこのスクリプト全体が構文エラーになり、
+ *  セッション画面が丸ごと真っ白になる**（実際にそうなっていた）。
+ *  なお、ここに script の開始タグを文字どおり書くのも駄目。HTML 側の
+ *  解析がスクリプトの終わりを見失い、同じく画面が出なくなる（これも踏んだ）。 */
+async function resumeImport(){
   const r=await fetch('/api/resume',{method:'POST',
     headers:{'Content-Type':'application/json'},body:JSON.stringify({sid})});
   const d=await r.json();
