@@ -2111,6 +2111,7 @@ const I18N={
   delConfirm:'确认删除?',deleting:'删除中…',delTitle:'删除',imported:'已导入 · 打开',
   renTitle:'改名',renPrompt:'新的名字：',renFail:'改名失败',
   import:'导入',importing:'导入中…',noSessions:'还没有记录。开始录音、上传或导入语音备忘录。',
+  modelDownloading:'正在下载语音识别模型…',modelLoading:'正在加载模型…',modelStarting:'准备中…',modelOnce:'仅首次需要，完成后即可录音',modelError:'模型加载失败',
   loadingMemos:'正在加载语音备忘录…',noMemos:'没有找到语音备忘录。',uploading:'正在上传',
   uploadFail:'上传失败',couldNotStart:'无法开始',importFail:'导入失败',delFail:'删除失败',
   allSessions:'← 全部记录',sessionTitle:'会话',transcriptH:'转写',waiting:'等待语音…',
@@ -2124,6 +2125,7 @@ const I18N={
   delConfirm:'削除しますか?',deleting:'削除中…',delTitle:'削除',imported:'取り込み済み · 開く',
   renTitle:'名前を変更',renPrompt:'新しい名前：',renFail:'変更に失敗',
   import:'取り込む',importing:'取り込み中…',noSessions:'まだ記録がありません。録音・アップロード・ボイスメモから。',
+  modelDownloading:'文字起こしモデルを取得しています…',modelLoading:'モデルを読み込んでいます…',modelStarting:'準備中…',modelOnce:'初回だけです。終われば録音できます',modelError:'モデルを読み込めませんでした',
   loadingMemos:'ボイスメモを読み込み中…',noMemos:'ボイスメモが見つかりません。',uploading:'アップロード中',
   uploadFail:'アップロード失敗',couldNotStart:'開始できません',importFail:'取り込み失敗',delFail:'削除に失敗',
   allSessions:'← すべての記録',sessionTitle:'セッション',transcriptH:'文字起こし',waiting:'音声を待機中…',
@@ -2137,6 +2139,7 @@ const I18N={
   delConfirm:'Delete?',deleting:'Deleting…',delTitle:'Delete',imported:'Imported · Open',
   renTitle:'Rename',renPrompt:'New name:',renFail:'Rename failed',
   import:'Import',importing:'Importing…',noSessions:'No sessions yet. Record, upload, or import a Voice Memo.',
+  modelDownloading:'Downloading the transcription model…',modelLoading:'Loading the model…',modelStarting:'Starting…',modelOnce:'First run only — recording works once this finishes',modelError:'Could not load the model',
   loadingMemos:'Loading Voice Memos…',noMemos:'No Voice Memos found.',uploading:'Uploading',
   uploadFail:'upload failed',couldNotStart:'could not start',importFail:'import failed',delFail:'delete failed',
   allSessions:'← all sessions',sessionTitle:'Session',transcriptH:'Transcript',waiting:'Waiting for speech…',
@@ -2176,6 +2179,13 @@ _INDEX_HTML = """<!doctype html><meta charset=utf-8>
    <a class=b2 id=graphlink href="/graph" target="_blank"
      style="padding:9px 16px;border-radius:9px;border:1px solid var(--line)"></a>
    <button id=btn onclick=toggle()></button></div></div>
+ <div class=card id=modelcard style="display:none">
+   <b id=modelmsg></b>
+   <div class=mut id=modelsub style="margin-top:4px"></div>
+   <div style="margin-top:8px;height:6px;background:var(--line);border-radius:3px;overflow:hidden">
+     <div id=modelbar style="height:100%;width:0;background:var(--acc);transition:width .4s"></div>
+   </div>
+ </div>
  <div class=card><div class=row>
    <b id=addAudioLabel></b>
    <div>
@@ -2293,7 +2303,35 @@ async function imp(i,btn){
   if(d.id)location='/s/'+d.id;
   else{alert(d.error||t('importFail'));btn.disabled=false;btn.textContent=t('import');}
 }
-applyStatic();refresh();setInterval(refresh,2000);
+/** モデルが使えるかを見て案内する。
+ *  **初回は 1.6 GB 近い取得が走る。** 何も出さないと「押しても動かない」に見えるので、
+ *  進み具合と、終わるまで録音できないことをはっきり書く。 */
+async function health(){
+  let d;
+  try{ d=await (await fetch('/api/health')).json(); }catch(_){ return; }
+  const card=document.getElementById('modelcard');
+  const btn=document.getElementById('btn');
+  if(d.state==='ready'){ card.style.display='none'; btn.disabled=false; return; }
+  card.style.display='';
+  btn.disabled=true;
+  const mb=n=>(n/1048576).toFixed(0)+' MB';
+  if(d.state==='error'){
+    document.getElementById('modelmsg').textContent=t('modelError');
+    document.getElementById('modelsub').textContent=d.error||'';
+    document.getElementById('modelbar').style.width='0';
+  }else if(d.state==='downloading'){
+    document.getElementById('modelmsg').textContent=t('modelDownloading');
+    document.getElementById('modelsub').textContent=
+      (d.got?`${mb(d.got)} / ${mb(d.total)}（${d.percent}%）`:t('modelStarting'))
+      +' — '+t('modelOnce');
+    document.getElementById('modelbar').style.width=(d.percent||0)+'%';
+  }else{
+    document.getElementById('modelmsg').textContent=t('modelLoading');
+    document.getElementById('modelsub').textContent='';
+    document.getElementById('modelbar').style.width='100%';
+  }
+}
+applyStatic();refresh();health();setInterval(refresh,2000);setInterval(health,1500);
 </script>"""
 
 _SESSION_HTML = """<!doctype html><meta charset=utf-8>
@@ -2646,6 +2684,10 @@ class NotesServer:
                     return self._send(200, _render(
                         _SESSION_HTML, sid=parts[1], sidjs=json.dumps(parts[1])))
                 if parts[0] == "api":
+                    # モデルが使えるか。初回は 1.6 GB 近い取得が走るので、
+                    # 画面が「押しても動かない」に見えないよう進み具合も返す。
+                    if parts[1:] == ["health"]:
+                        return self._json(server.controller.model_status())
                     if parts[1:] == ["sessions"]:
                         return self._json(server._api_sessions())
                     if parts[1:] == ["graph"]:

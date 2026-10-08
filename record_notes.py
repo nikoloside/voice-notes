@@ -203,6 +203,50 @@ class VoiceNotesApp:
         self.recorder = rec
         return True
 
+    # 初回だけモデルを取りに行く。**ここが配布で一番はまる所**：
+    # 1.6 GB 近い取得が無言で走り、画面には何も出ないので「押しても動かない」に見える。
+    # 進み具合は取得先の置き場の大きさで測る（取得側の内部には手を入れない）。
+    MODEL_REPOS = {
+        "large-v3-turbo": ("models--mobiuslabsgmbh--faster-whisper-large-v3-turbo", 1_621_665_983),
+        "large-v3":       ("models--Systran--faster-whisper-large-v3",              3_087_000_000),
+        "medium":         ("models--Systran--faster-whisper-medium",                1_530_000_000),
+        "small":          ("models--Systran--faster-whisper-small",                   484_000_000),
+        "tiny":           ("models--Systran--faster-whisper-tiny",                     75_000_000),
+    }
+
+    def model_status(self) -> dict:
+        """モデルが使えるか、取得中なら何割か。画面はこれを見て案内を出す。"""
+        if self._ready.is_set():
+            return {"state": "ready"}
+        if self._model_error:
+            return {"state": "error", "error": self._model_error}
+
+        name = str(self.cfg["model"]["name"])
+        entry = self.MODEL_REPOS.get(name)
+        if not entry:
+            return {"state": "loading", "name": name}
+        folder, total = entry
+        root = Path(
+            os.environ.get("HF_HUB_CACHE")
+            or os.environ.get("HUGGINGFACE_HUB_CACHE")
+            or (Path.home() / ".cache" / "huggingface" / "hub")
+        ) / folder / "blobs"
+        got = 0
+        if root.exists():
+            for f in root.iterdir():                 # .incomplete も数に入れる
+                try: got += f.stat().st_size
+                except OSError: pass
+        if got == 0:
+            return {"state": "downloading", "name": name, "percent": 0,
+                    "got": 0, "total": total}
+        # 取り終わっているなら、残りは読み込みの時間。
+        # ここで「取得中 99%」と出すと、何を待っているのか嘘になる。
+        if got >= total:
+            return {"state": "loading", "name": name}
+        return {"state": "downloading", "name": name,
+                "percent": min(99, int(got * 100 / total)),
+                "got": got, "total": total}
+
     def load_model(self) -> bool:
         if self._ready.is_set():
             return True
@@ -476,6 +520,8 @@ class VoiceNotesApp:
                 import_file=self.start_import,
                 resume_import=self.resume_import,
                 set_language=self.set_language,
+                # 画面にモデルの用意が済んだかを出すため（初回は取得に時間がかかる）
+                model_status=self.model_status,
             ),
             host=str(scfg["host"]),
             port=int(scfg["port"]),

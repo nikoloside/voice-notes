@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- アプリに追加する項目。Tauri が生成する Info.plist へ混ぜ込まれる。
+
+     **マイクの用途説明が無いと、macOS は録音をその場で拒否する。**
+     しかもアプリ側にはエラーらしいエラーが出ず「録音できているのに無音」になる。
+     ここに書いた文がそのまま許可ダイアログに出るので、何に使うかを具体的に書く。 -->
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>録音して文字起こしするためにマイクを使います。音声はこの Mac の中だけで処理され、どこへも送信しません。</string>
+
+  <!-- 画面共有や会議の音を取り込む構成で使う場合に要る。
+       使わなければ出ないので、入れておいて害は無い。 -->
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>会議などのシステム音声を録音して文字起こしするために使います。</string>
+
+  <!-- 書き出した notes.md / summary.md を保存先から開くときに出ることがある。 -->
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>文字起こしと要約のファイルを読み書きするために使います。</string>
+</dict>
+</plist>
