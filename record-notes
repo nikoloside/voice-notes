@@ -24,5 +24,12 @@ if [[ -n "${NVIDIA_LIBS}" ]]; then
     export LD_LIBRARY_PATH="${NVIDIA_LIBS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
+# Local summaries need Ollama; start it in the background if it isn't up.
+if command -v ollama >/dev/null 2>&1 && ! curl -s -m 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+    LOGDIR="${XDG_CACHE_HOME:-$HOME/.cache}"; mkdir -p "$LOGDIR"
+    nohup ollama serve >>"$LOGDIR/ollama-serve.log" 2>&1 &
+    echo "[ollama] started (log: $LOGDIR/ollama-serve.log)"
+fi
+
 export PYTHONUNBUFFERED=1
 exec "$PY" "$HERE/record_notes.py" "$@"

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import queue
 import re
 import shutil
@@ -568,6 +569,33 @@ def _parse_graph_json(raw: str) -> dict:
     return {"entities": ents, "relations": rels}
 
 
+def _resolve_key(value: str) -> str:
+    """'env:NAME' -> $NAME, or the contents of ~/.config/voice-notes/NAME.
+    'envfile:/path/file.env:NAME' -> NAME from that KEY=VALUE file.
+    Anything else is returned unchanged."""
+    value = (value or "").strip()
+    if value.startswith("envfile:"):
+        path, _, name = value[8:].rpartition(":")
+        try:
+            for line in Path(path).expanduser().read_text().splitlines():
+                k, sep, v = line.strip().partition("=")
+                if sep and k.strip() == name and not k.startswith("#"):
+                    return v.strip().strip('"').strip("'")
+        except OSError:
+            pass
+        return ""
+    if not value.startswith("env:"):
+        return value
+    name = value[4:].strip()
+    if os.environ.get(name):
+        return os.environ[name].strip()
+    f = Path.home() / ".config" / "voice-notes" / name
+    try:
+        return f.read_text().strip()
+    except OSError:
+        return ""
+
+
 class Summarizer:
     """Turn a transcript into summary/notes markdown — on your own machines.
 
@@ -578,6 +606,17 @@ class Summarizer:
       "openai"  -> always the OpenAI-compatible server.
       "ollama"  -> always Ollama.
       "builtin" -> never use an LLM.
+      "local"   -> local Ollama first (needs ollama_model pulled); if it's
+                   down, the OpenAI-compatible server (e.g. Claude API) as
+                   backup; else built-in.
+    openai_api_key "env:NAME" reads the key from that environment variable
+    (or ~/.config/voice-notes/NAME), so the key needn't live in config.toml.
+    "envfile:/path/to/file.env:NAME" reads NAME from a KEY=VALUE file.
+
+    claude_url / claude_model / claude_api_key: an optional last-resort
+    OpenAI-compatible endpoint (e.g. Claude via Cloudflare AI Gateway
+    ".../compat", model "anthropic/claude-sonnet-5-5"), tried after the
+    primary server and Ollama.
     """
 
     def __init__(self, backend: str = "auto",
@@ -585,22 +624,51 @@ class Summarizer:
                  ollama_url: str = "http://127.0.0.1:11434",
                  openai_url: str = "",
                  openai_model: str = "",
-                 openai_api_key: str = "lm-studio"):
+                 openai_api_key: str = "lm-studio",
+                 claude_url: str = "",
+                 claude_model: str = "",
+                 claude_api_key: str = ""):
         self.backend = backend.lower()
         self.ollama_model = ollama_model
         self.ollama_url = ollama_url.rstrip("/")
         self.openai_url = openai_url.rstrip("/")
         self.openai_model = openai_model
-        self.openai_api_key = openai_api_key
+        self.openai_api_key = _resolve_key(openai_api_key)
+        self.claude_url = claude_url.rstrip("/")
+        self.claude_model = claude_model
+        self.claude_api_key = _resolve_key(claude_api_key)
         self._openai_model_cache = ""
         self._backend_cache: tuple[str | None, float] | None = None
 
     def _ollama_up(self) -> bool:
+        """Ollama answers AND has the configured model (an empty Ollama
+        would just error on every prompt)."""
         try:
-            with urlrequest.urlopen(self.ollama_url + "/api/tags", timeout=2):
-                return True
+            with urlrequest.urlopen(self.ollama_url + "/api/tags", timeout=2) as r:
+                names = {m.get("name", "") for m in json.loads(r.read().decode("utf-8")).get("models", [])}
         except Exception:
             return False
+        want = self.ollama_model
+        return want in names or (":" not in want and f"{want}:latest" in names)
+
+    def _openai_headers(self, url: str | None = None, key: str | None = None) -> dict:
+        url = self.openai_url if url is None else url
+        key = self.openai_api_key if key is None else key
+        # Cloudflare blocks the default Python-urllib agent (error 1010).
+        h = {"User-Agent": "voice-notes/1.0"}
+        if key:
+            if "gateway.ai.cloudflare.com" in url:
+                h["cf-aig-authorization"] = f"Bearer {key}"
+            else:
+                h["Authorization"] = f"Bearer {key}"
+            if "anthropic.com" in url:
+                h["x-api-key"] = key
+                h["anthropic-version"] = "2023-06-01"
+        return h
+
+    def _claude_up(self) -> bool:
+        # The gateway has no cheap /models probe; configured = usable.
+        return bool(self.claude_url and self.claude_model and self.claude_api_key)
 
     def _openai_up(self) -> bool:
         if not self.openai_url:
@@ -608,9 +676,8 @@ class Summarizer:
         try:
             # hosted APIs (DeepSeek etc.) 401 on unauthenticated /models —
             # send the key so the probe reflects real usability
-            req = urlrequest.Request(self.openai_url + "/models", headers=(
-                {"Authorization": f"Bearer {self.openai_api_key}"}
-                if self.openai_api_key else {}))
+            req = urlrequest.Request(self.openai_url + "/models",
+                                     headers=self._openai_headers())
             with urlrequest.urlopen(req, timeout=5):
                 return True
         except Exception:
@@ -618,15 +685,28 @@ class Summarizer:
 
     def _llm_backend(self) -> str | None:
         """Which backend to use right now (probe results cached ~30 s)."""
-        if self.backend in ("openai", "ollama"):
+        if self.backend in ("openai", "ollama", "claude"):
             return self.backend
         if self.backend == "builtin":
             return None
         now = time.monotonic()
         if self._backend_cache and now - self._backend_cache[1] < 30:
             return self._backend_cache[0]
-        resolved = ("openai" if self._openai_up()
-                    else "ollama" if self._ollama_up() else None)
+        if self.backend == "local":
+            resolved = ("ollama" if self._ollama_up()
+                        else "openai" if self._openai_up()
+                        else "claude" if self._claude_up() else None)
+        else:
+            # 2026-11-19: Mac Studio に届かないときは Claude API（ローカルの 7B より先）
+            resolved = ("openai" if self._openai_up()
+                        else "claude" if self._claude_up()
+                        else "ollama" if self._ollama_up() else None)
+        if resolved != getattr(self, "_last_logged", "?"):
+            self._last_logged = resolved
+            print(f"[summary] backend: {resolved or 'builtin'}"
+                  + (f" ({self.ollama_model})" if resolved == "ollama"
+                     else f" ({self.openai_model or self.openai_url})" if resolved == "openai"
+                     else f" ({self.claude_model})" if resolved == "claude" else ""))
         self._backend_cache = (resolved, now)
         return resolved
 
@@ -636,25 +716,28 @@ class Summarizer:
 
     def _openai_first_model(self) -> str:
         if not self._openai_model_cache:
-            with urlrequest.urlopen(self.openai_url + "/models",
-                                    timeout=5) as resp:
+            req = urlrequest.Request(self.openai_url + "/models",
+                                     headers=self._openai_headers())
+            with urlrequest.urlopen(req, timeout=5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             models = [m.get("id", "") for m in data.get("data", [])]
             self._openai_model_cache = models[0] if models else ""
         return self._openai_model_cache
 
-    def _openai_generate(self, prompt: str) -> str:
+    def _openai_generate(self, prompt: str, claude: bool = False) -> str:
+        url = self.claude_url if claude else self.openai_url
         payload = json.dumps({
-            "model": self.openai_model or self._openai_first_model(),
+            "model": self.claude_model if claude else (self.openai_model or self._openai_first_model()),
             "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.3,
             "stream": False,
+            # Newer Claude models reject `temperature`; local servers want it.
+            **({"max_tokens": 8192} if claude else {"temperature": 0.3}),
         }).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        if self.openai_api_key:
-            headers["Authorization"] = f"Bearer {self.openai_api_key}"
+        headers = {"Content-Type": "application/json",
+                   **(self._openai_headers(self.claude_url, self.claude_api_key)
+                      if claude else self._openai_headers())}
         req = urlrequest.Request(
-            self.openai_url + "/chat/completions", data=payload,
+            url + "/chat/completions", data=payload,
             headers=headers)
         try:
             with urlrequest.urlopen(req, timeout=600) as resp:
@@ -677,13 +760,66 @@ class Summarizer:
             "message", {}).get("content", "") or ""
         return _strip_think(text)
 
-    def _generate(self, prompt: str, num_ctx: int = 8192) -> str:
-        backend = self._llm_backend()
+    # A backend that just failed is skipped for this long, so a dead Mac
+    # Studio is not retried (and waited on) for every block of a transcript.
+    _FAIL_COOLDOWN = 300
+
+    def _fallback_chain(self, first: str | None) -> list[str]:
+        """Backends to try, in order: the probed one first, then the rest.
+        auto: Mac Studio (openai) -> Claude API -> local Ollama.
+        local: Ollama -> Mac Studio -> Claude API."""
+        if self.backend in ("openai", "ollama", "claude"):
+            return [self.backend]
+        if self.backend == "builtin":
+            return []
+        order = (["ollama", "openai", "claude"] if self.backend == "local"
+                 else ["openai", "claude", "ollama"])
+        configured = {"openai": bool(self.openai_url), "claude": self._claude_up(),
+                      "ollama": bool(self.ollama_url and self.ollama_model)}
+        chain = ([first] if first else []) + [b for b in order if b != first and configured[b]]
+        now = time.monotonic()
+        failed = getattr(self, "_failed_at", {})
+        fresh = [b for b in chain if now - failed.get(b, -1e9) > self._FAIL_COOLDOWN]
+        return fresh or chain
+
+    def _generate_with(self, backend: str, prompt: str, num_ctx: int) -> str:
         if backend == "openai":
             return self._openai_generate(prompt)
         if backend == "ollama":
             return self._ollama_generate(prompt, num_ctx=num_ctx)
+        if backend == "claude":
+            return self._openai_generate(prompt, claude=True)
         return ""
+
+    def _generate(self, prompt: str, num_ctx: int = 8192) -> str:
+        """Generate with automatic fallback: when the Mac Studio is down or
+        answers with an error (e.g. HTTP 400 "model failed to load"), the same
+        prompt goes to the Claude API, then local Ollama. Raises only when
+        every backend failed (the caller marks the summary as failed —
+        no silent extractive fallback)."""
+        chain = self._fallback_chain(self._llm_backend())
+        if not chain:
+            raise RuntimeError("no LLM backend configured")
+        errors = []
+        for i, backend in enumerate(chain):
+            try:
+                out = self._generate_with(backend, prompt, num_ctx)
+                if not out.strip():
+                    raise RuntimeError("empty response")
+                if i:
+                    print(f"[summary] fell back to {backend}")
+                return out
+            except Exception as e:
+                errors.append(f"{backend}: {e}")
+                if not hasattr(self, "_failed_at"):
+                    self._failed_at = {}
+                self._failed_at[backend] = time.monotonic()
+                if i + 1 < len(chain):
+                    print(f"[summary] {backend} failed ({e}); trying {chain[i + 1]}")
+        last = errors[-1] if errors else "unknown"
+        # Keep the last backend's status code in the text: callers decide on
+        # "400 = too long, split" from it.
+        raise RuntimeError("all LLM backends failed — " + " | ".join(errors) + f" [{last}]")
 
     def _ollama_generate(self, prompt: str, num_ctx: int = 8192) -> str:
         payload = json.dumps({
@@ -912,13 +1048,84 @@ def _layered_summaries(summarizer: Summarizer, transcript: str) -> tuple[str, st
     if not summarizer.available():
         return "", ""
     transcript = collapse_repeats(transcript)
+    summarizer.last_error = ""
     try:
         layer2 = _clean_md_headings(summarizer.full_summary(transcript))
         layer3 = _clean_md_headings(summarizer.one_page(layer2)) if layer2 else ""
+        if not layer2:
+            summarizer.last_error = "LLM returned an empty summary"
         return layer2, layer3
     except Exception as e:
+        summarizer.last_error = str(e)
         print(f"[notes] layered summarization failed ({e})")
         return "", ""
+
+
+SUMMARY_FAILED_MARK = "<!-- voice-notes:summary-failed -->"
+
+
+def _failed_summary_body(reason: str) -> str:
+    """What summary.md says when every LLM backend failed. No extractive
+    stand-in (2026-11-19): a fake summary looks real and is worse than none.
+    The session page shows a "Redo summary" button for this state."""
+    return (f"{SUMMARY_FAILED_MARK}\n## ⚠ 摘要失败 / Summary failed\n\n"
+            f"Mac Studio、Claude API、本机 Ollama 都没能生成摘要。转写原文完好（notes.md / transcript.md）。\n"
+            f"网络或 Mac Studio 恢复后，在本页按「重做摘要」。\n\n"
+            f"原因：`{(reason or 'no LLM backend reachable')[:500]}`\n")
+
+
+def redo_summary(sd: Path, summarizer: "Summarizer") -> tuple[bool, str]:
+    """Redo Layer 2/3 (+ notes.md, entities) for one finished session from its
+    transcript. Layer 1 is never touched; the old summary.md is kept as
+    summary.md.bak-<time>. On failure summary.md is left as it was."""
+    transcript = (sd / "transcript.md").read_text() if (sd / "transcript.md").exists() else ""
+    if not transcript.strip():
+        return False, "no transcript"
+    meta = {}
+    try:
+        meta = json.loads((sd / "meta.json").read_text())
+    except Exception:
+        pass
+    language = meta.get("language") or "zh"
+    title = meta.get("title") or sd.name
+    old = (sd / "summary.md").read_text() if (sd / "summary.md").exists() else ""
+    lines = old.splitlines()
+    head = (f"{lines[0]}\n\n{lines[2]}\n\n"
+            if len(lines) >= 3 and lines[0].startswith("# ") and lines[2].startswith("_")
+            else f"# {title}\n\n_resummarized_\n\n")
+    print(f"[notes] Redo summary '{title}' ({len(transcript)} chars)...")
+    layer2, layer3 = _layered_summaries(summarizer, transcript)
+    if not layer2:
+        return False, getattr(summarizer, "last_error", "") or "no LLM backend reachable"
+    if old:
+        (sd / f"summary.md.bak-{time.strftime('%Y%m%d-%H%M%S')}").write_text(old)
+    (sd / "summary.md").write_text(head + _summary_body(layer2, layer3, language) + "\n")
+    try:                                   # notes.md shows the layers too
+        records = json.loads((sd / "chunks.json").read_text())
+        segments = [(float(t), str(x)) for r in sorted(records, key=lambda r: int(r.get("index", 0)))
+                    for t, x in r.get("segments", []) if x]
+        source = meta.get("source") or ("mic + speakers" if meta.get("system_audio") else "mic")
+        (sd / "notes.md").write_text(_running_notes_md(
+            title, segments, "done", duration=meta.get("duration", ""), source=source,
+            llm_layer2=layer2, llm_final=layer3, language=language))
+    except Exception as e:
+        print(f"[notes] notes.md rebuild failed ({e})")
+    try:
+        build_entities(sd, summarizer, force=True)
+    except Exception as e:
+        print(f"[notes] entity extraction failed ({e})")
+    print(f"[notes] Redo summary done: {sd / 'summary.md'}")
+    return True, f"L2 {len(layer2)} chars, L3 {len(layer3)} chars"
+
+
+def summary_failed(session_dir: Path) -> bool:
+    """True when this session's summary is missing, failed, or is the old
+    built-in extractive stand-in — i.e. it should be redone."""
+    p = session_dir / "summary.md"
+    if not p.exists():
+        return False
+    s = p.read_text(errors="ignore")
+    return SUMMARY_FAILED_MARK in s or "Built-in extractive summary" in s
 
 
 def build_entities(session_dir: Path, summarizer: Summarizer,
@@ -927,6 +1134,8 @@ def build_entities(session_dir: Path, summarizer: Summarizer,
     entities.json. Reuses the cache unless force=True. Returns the graph dict
     (possibly {} when no LLM / no summary)."""
     out = session_dir / "entities.json"
+    if summary_failed(session_dir):        # nothing real to extract from
+        return {}
     if out.exists() and not force:
         try:
             return json.loads(out.read_text())
@@ -1241,11 +1450,8 @@ class NotesSession:
         self._llm_layer2, self._llm_final = _layered_summaries(
             self.summarizer, transcript)
         self._write_notes()
-        try:
-            body = _summary_body(self._llm_layer2, self._llm_final, self.language) \
-                or self.summarizer.summarize(transcript)
-        except Exception as e:
-            body = f"## Summary\n(Summarization failed: {e})"
+        body = _summary_body(self._llm_layer2, self._llm_final, self.language) \
+            or _failed_summary_body(getattr(self.summarizer, "last_error", ""))
         dur = _fmt_ts(self._consumed / self.sample_rate)
         started = datetime.fromtimestamp(self.started).strftime("%Y-%m-%d %H:%M")
         head = (f"# Session notes — {started}\n\n"
@@ -1463,7 +1669,7 @@ class ImportSession:
                 self.summarizer, transcript)
             self._write_notes()
             body = _summary_body(self._llm_layer2, self._llm_final, self.language) \
-                or self.summarizer.summarize(transcript)
+                or _failed_summary_body(getattr(self.summarizer, "last_error", ""))
             started = datetime.fromtimestamp(self.started).strftime("%Y-%m-%d %H:%M")
             head = (f"# {self.name}\n\n"
                     f"_{_fmt_ts(self._duration)} audio · imported {started}"
@@ -2115,7 +2321,7 @@ const I18N={
   loadingMemos:'正在加载语音备忘录…',noMemos:'没有找到语音备忘录。',uploading:'正在上传',
   uploadFail:'上传失败',couldNotStart:'无法开始',importFail:'导入失败',delFail:'删除失败',
   allSessions:'← 全部记录',sessionTitle:'会话',transcriptH:'转写',waiting:'等待语音…',
-  stopBtn:'■ 停止',resume:'重新转换',couldNotResume:'无法重新转换',
+  stopBtn:'■ 停止',resume:'重新转换',redo:'↻ 重做摘要',redoing:'摘要生成中…',couldNotResume:'无法重新转换',
   l1:'原始转写',l2:'全文总结',l3:'一页纸',
   st_recording:'录音中',st_transcribing:'转写中…',st_summarizing:'总结中…',st_done:'完成',st_error:'错误',
   src_uploaded:'上传',src_memo:'语音备忘录',src_micspk:'麦克风 + 扬声器',src_mic:'麦克风',preparing:'正在准备音频…'},
@@ -2129,7 +2335,7 @@ const I18N={
   loadingMemos:'ボイスメモを読み込み中…',noMemos:'ボイスメモが見つかりません。',uploading:'アップロード中',
   uploadFail:'アップロード失敗',couldNotStart:'開始できません',importFail:'取り込み失敗',delFail:'削除に失敗',
   allSessions:'← すべての記録',sessionTitle:'セッション',transcriptH:'文字起こし',waiting:'音声を待機中…',
-  stopBtn:'■ 停止',resume:'変換を再開',couldNotResume:'再開できません',
+  stopBtn:'■ 停止',resume:'変換を再開',redo:'↻ 要約をやり直す',redoing:'要約中…',couldNotResume:'再開できません',
   l1:'生の文字起こし',l2:'全文要約',l3:'1ページ',
   st_recording:'録音中',st_transcribing:'文字起こし中…',st_summarizing:'要約中…',st_done:'完了',st_error:'エラー',
   src_uploaded:'アップロード',src_memo:'ボイスメモ',src_micspk:'マイク + スピーカー',src_mic:'マイク',preparing:'音声を準備中…'},
@@ -2143,7 +2349,7 @@ const I18N={
   loadingMemos:'Loading Voice Memos…',noMemos:'No Voice Memos found.',uploading:'Uploading',
   uploadFail:'upload failed',couldNotStart:'could not start',importFail:'import failed',delFail:'delete failed',
   allSessions:'← all sessions',sessionTitle:'Session',transcriptH:'Transcript',waiting:'Waiting for speech…',
-  stopBtn:'■ Stop',resume:'Resume conversion',couldNotResume:'could not resume',
+  stopBtn:'■ Stop',resume:'Resume conversion',redo:'↻ Redo summary',redoing:'Summarizing…',couldNotResume:'could not resume',
   l1:'Raw transcript',l2:'Full summary',l3:'One page',
   st_recording:'Recording',st_transcribing:'Transcribing…',st_summarizing:'Summarizing…',st_done:'Done',st_error:'Error',
   src_uploaded:'uploaded',src_memo:'Voice Memo',src_micspk:'mic + speakers',src_mic:'mic',preparing:'Preparing audio…'}
@@ -2348,6 +2554,8 @@ _SESSION_HTML = """<!doctype html><meta charset=utf-8>
      onclick="stopNow(this)"></button>
    <button id=resume class=b2 style="margin-top:8px;display:none"
      onclick="resumeImport()"></button>
+   <button id=redo class=b2 style="margin-top:8px;display:none"
+     onclick="redoSummary(this)"></button>
   </div></div>
  <div id=progress></div>
  <div class=card id=errcard style="display:none;color:var(--rec)"></div>
@@ -2418,6 +2626,10 @@ async function refresh(){
   document.getElementById('stop').style.display=d.status==='recording'?'':'none';
   document.getElementById('resume').style.display=
     (d.source!=='live'&&d.status!=='done')?'':'none';
+  const rb=document.getElementById('redo');
+  rb.style.display=(d.status==='done'&&(d.summary_failed||d.redoing))?'':'none';
+  rb.disabled=!!d.redoing;
+  rb.textContent=d.redoing?t('redoing'):t('redo');
   const ec=document.getElementById('errcard');
   if(d.status==='error'){ec.style.display='';ec.textContent=d.error||'failed';}
   stages(d.status,!!d.transcript,!!d.notes);
@@ -2448,6 +2660,16 @@ async function stopNow(btn){
  *  セッション画面が丸ごと真っ白になる**（実際にそうなっていた）。
  *  なお、ここに script の開始タグを文字どおり書くのも駄目。HTML 側の
  *  解析がスクリプトの終わりを見失い、同じく画面が出なくなる（これも踏んだ）。 */
+async function redoSummary(btn){
+  btn.disabled=true;btn.textContent=t('redoing');
+  const r=await fetch('/api/redo-summary',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({sid})});
+  const d=await r.json();
+  if(!d.id){btn.disabled=false;btn.textContent=t('redo');
+    document.getElementById('errcard').style.display='';
+    document.getElementById('errcard').textContent=d.error||'failed';}
+  refresh();
+}
 async function resumeImport(){
   const r=await fetch('/api/resume',{method:'POST',
     headers:{'Content-Type':'application/json'},body:JSON.stringify({sid})});
@@ -2538,6 +2760,8 @@ class NotesServer:
         meta["transcript"] = read("transcript.md")
         meta["notes"] = read("notes.md")
         meta["summary"] = read("summary.md")
+        meta["summary_failed"] = summary_failed(d)
+        meta["redoing"] = bool(getattr(self.controller, "redoing", lambda _s: False)(sid))
         return meta
 
     def _api_sessions(self) -> list[dict]:
@@ -2764,6 +2988,14 @@ class NotesServer:
                         Path(memo["path"]), memo["title"], "memo")
                     return self._json({"id": sid} if sid else
                                       {"error": "model still loading — retry shortly"})
+                if parts == ["api", "redo-summary"]:
+                    sid = self._body_json().get("sid")
+                    if not isinstance(sid, str) or not _ID_RE.match(sid):
+                        return self._json({"error": "bad session id"})
+                    if not hasattr(server.controller, "redo_summary"):
+                        return self._json({"error": "redo not available"})
+                    err = server.controller.redo_summary(sid)
+                    return self._json({"error": err} if err else {"id": sid})
                 if parts == ["api", "resume"]:
                     sid = self._body_json().get("sid")
                     if not isinstance(sid, str) or not _ID_RE.match(sid):

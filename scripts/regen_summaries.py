@@ -30,6 +30,9 @@ summarizer = Summarizer(
     openai_url=cfg.get("openai_url", ""),
     openai_model=cfg.get("openai_model", ""),
     openai_api_key=cfg.get("openai_api_key", "lm-studio"),
+    claude_url=cfg.get("claude_url", ""),
+    claude_model=cfg.get("claude_model", ""),
+    claude_api_key=cfg.get("claude_api_key", ""),
 )
 print(f"[regen] backend={summarizer.backend} openai={summarizer.openai_url} "
       f"model={summarizer.openai_model}", flush=True)

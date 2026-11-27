@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from voice_notes import (  # noqa: E402
-    Summarizer, _layered_summaries, _summary_body, build_entities,
+    Summarizer, _layered_summaries, _summary_body, build_entities, summary_failed,
 )
 from rebuild_notes import rebuild_one  # noqa: E402
 
@@ -33,7 +33,7 @@ if want_extractive:
     targets = sorted(
         d for d in BASE.iterdir()
         if d.is_dir() and (d / "summary.md").exists()
-        and MARK in (d / "summary.md").read_text(errors="ignore"))
+        and summary_failed(d))           # 抽取版・「摘要失败」のもの
 elif args:
     targets = [BASE / a for a in args]
 else:
@@ -51,6 +51,9 @@ summarizer = Summarizer(
     openai_url=cfg.get("openai_url", ""),
     openai_model=cfg.get("openai_model", ""),
     openai_api_key=cfg.get("openai_api_key", "lm-studio"),
+    claude_url=cfg.get("claude_url", ""),
+    claude_model=cfg.get("claude_model", ""),
+    claude_api_key=cfg.get("claude_api_key", ""),
 )
 print(f"[resum] backend={summarizer.backend} openai={summarizer.openai_url} "
       f"model={summarizer.openai_model}", flush=True)

@@ -153,6 +153,70 @@ class MicRecorder:
             pass
 
 
+class _MLXModel:
+    """faster-whisper-shaped wrapper around mlx-whisper (Apple Silicon GPU).
+
+    Supports the two calls this app makes: detect_language(audio=) and
+    transcribe(audio, **kwargs) -> (segments, info). MLX GPU streams are
+    per-thread, so every MLX call runs on one dedicated thread.
+    """
+
+    _REPOS = {
+        "large-v3-turbo": "mlx-community/whisper-large-v3-turbo",
+        "large-v3": "mlx-community/whisper-large-v3-mlx",
+        "small": "mlx-community/whisper-small-mlx",
+    }
+    # Whisper's classic hallucinations on silence / noise.
+    _JUNK = {"ご視聴ありがとうございました", "ご視聴ありがとうございました。",
+             "Thank you.", "you", "字幕由Amara.org社区提供",
+             "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目"}
+
+    def __init__(self, name: str):
+        from concurrent.futures import ThreadPoolExecutor
+        import mlx.core as mx
+        import mlx_whisper
+        from mlx_whisper.transcribe import ModelHolder
+
+        self._mx = mx
+        self._mlx_whisper = mlx_whisper
+        self.repo = self._REPOS.get(name, name)
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx")
+        print(f"[model] Loading '{self.repo}' on Apple GPU (MLX).")
+        self._model = self._pool.submit(ModelHolder.get_model, self.repo, mx.float16).result()
+
+    def detect_language(self, audio):
+        return self._pool.submit(self._detect_language, audio).result()
+
+    def transcribe(self, audio, **kwargs):
+        return self._pool.submit(self._transcribe, audio, kwargs).result()
+
+    def _detect_language(self, audio):
+        from mlx_whisper.audio import log_mel_spectrogram, pad_or_trim, N_FRAMES, N_SAMPLES
+
+        mel = log_mel_spectrogram(audio, n_mels=self._model.dims.n_mels, padding=N_SAMPLES)
+        mel = pad_or_trim(mel, N_FRAMES, axis=-2).astype(self._mx.float16)
+        _, probs = self._model.detect_language(mel)
+        ranked = sorted(probs.items(), key=lambda kv: -kv[1])
+        return ranked[0][0], ranked[0][1], ranked
+
+    def _transcribe(self, audio, kw):
+        from types import SimpleNamespace
+        import numpy as np
+
+        if kw.get("vad_filter", True) and float(np.sqrt(np.mean(np.square(audio)))) < 0.002:
+            return iter(()), SimpleNamespace(language=kw.get("language"))
+        r = self._mlx_whisper.transcribe(
+            audio, path_or_hf_repo=self.repo, language=kw.get("language"),
+            initial_prompt=kw.get("initial_prompt"),
+            condition_on_previous_text=bool(kw.get("condition_on_previous_text", True)),
+            verbose=None)
+        segs = [SimpleNamespace(start=g["start"], end=g["end"], text=g["text"])
+                for g in r["segments"]
+                if g["text"].strip() not in self._JUNK
+                and not (g.get("no_speech_prob", 0) > 0.6 and g.get("avg_logprob", 0) < -1)]
+        return iter(segs), SimpleNamespace(language=r.get("language"))
+
+
 class VoiceNotesApp:
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -264,6 +328,14 @@ class VoiceNotesApp:
             return True
 
     def _load_model(self):
+        backend = str(self.cfg["model"].get("backend", "auto")).lower()
+        if backend in ("auto", "mlx") and sys.platform == "darwin":
+            try:
+                return _MLXModel(str(self.cfg["model"]["name"]))
+            except ImportError:
+                if backend == "mlx":
+                    raise
+                print("[info] mlx-whisper not installed; using faster-whisper on CPU (slow on Mac).")
         _preload_cuda_libs()
         from faster_whisper import WhisperModel
 
@@ -368,6 +440,9 @@ class VoiceNotesApp:
             openai_url=str(scfg["openai_url"]),
             openai_model=str(scfg["openai_model"]),
             openai_api_key=str(scfg["openai_api_key"]),
+            claude_url=str(scfg.get("claude_url", "")),
+            claude_model=str(scfg.get("claude_model", "")),
+            claude_api_key=str(scfg.get("claude_api_key", "")),
         )
 
     def create_import_session(self, path: Path, title: str, source: str = "upload",
@@ -399,6 +474,34 @@ class VoiceNotesApp:
     def start_import(self, path, title: str, source: str = "upload"):
         session = self.create_import_session(Path(path), title, source)
         return session.id if session else None
+
+    def redoing(self, sid: str) -> bool:
+        t = getattr(self, "_redo_threads", {}).get(sid)
+        return bool(t and t.is_alive())
+
+    def redo_summary(self, sid: str):
+        """「重做摘要」：Layer 2/3 だけ作り直す（転写はそのまま）。別スレッドで。
+        返り値はエラー文（受け付けたら None）。"""
+        sd = self.notes_dir / sid
+        if not (sd / "transcript.md").exists():
+            return "no transcript"
+        if not hasattr(self, "_redo_threads"):
+            self._redo_threads = {}
+        if self.redoing(sid):
+            return None
+        summarizer = self._notes_summarizer()
+        if not summarizer.available():
+            return "LLM に届きません（Mac Studio・Claude API・Ollama のどれも）"
+
+        from voice_notes import redo_summary
+
+        def run():
+            ok, msg = redo_summary(sd, summarizer)
+            print(f"[notes] redo summary {sid}: {'OK' if ok else 'FAILED'} ({msg})")
+        t = threading.Thread(target=run, daemon=True)
+        self._redo_threads[sid] = t
+        t.start()
+        return None
 
     def resume_import(self, sid: str):
         session = self.import_sessions.get(sid)
@@ -522,6 +625,9 @@ class VoiceNotesApp:
                 set_language=self.set_language,
                 # 画面にモデルの用意が済んだかを出すため（初回は取得に時間がかかる）
                 model_status=self.model_status,
+                # 「重做摘要」ボタン（2026-11-20）
+                redo_summary=self.redo_summary,
+                redoing=self.redoing,
             ),
             host=str(scfg["host"]),
             port=int(scfg["port"]),
