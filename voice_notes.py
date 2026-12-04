@@ -458,6 +458,39 @@ _ONE_PAGE_PROMPT = """\
 ---
 """
 
+_TITLE_PROMPT = """\
+下面是一场录音整理好的纪要。请根据内容给这场录音起一个标题。
+
+要求：
+- 用纪要的主要语言输出（中文纪要用中文，日文用日文，英文用英文）。
+- 说清楚这场录音主要在讲什么（主题 + 关键结论或对象），不要写成「会议记录」「录音」这种空标题。
+- 简短：中文/日文 20 字以内，英文 10 个词以内。宁可短，只留最核心的主题。
+- 只输出标题本身一行：不要引号、不要编号、不要「标题：」、不要句号。
+
+纪要：
+---
+{summary}
+---
+"""
+
+
+def _clean_title(raw: str) -> str:
+    """One line, no quotes / labels / markdown, at most 60 chars."""
+    raw = _strip_think(raw or "")
+    lines = [l.strip() for l in raw.splitlines() if l.strip()]
+    if not lines:
+        return ""
+    t = lines[0]
+    t = re.sub(r"^#+\s*", "", t)
+    t = re.sub(r"^(标题|タイトル|title)\s*[:：]\s*", "", t, flags=re.I)
+    t = t.strip(" \t*_`")
+    for a, b in ('""', "''", "“”", "‘’", "「」", "『』", "【】"):
+        if len(t) > 2 and t[0] == a and t[-1] == b:   # only a wrapping pair
+            t = t[1:-1].strip()
+    t = t.rstrip("。．.")
+    return t[:60]
+
+
 _ENTITIES_PROMPT = """\
 你是一个知识图谱抽取助手。下面是一场会议/录音的整理笔记。请从中抽取出知识实体
 和它们之间的关系，用于把多场会议连成一张个人知识图谱。
@@ -930,6 +963,13 @@ class Summarizer:
         return self._generate(
             _ONE_PAGE_PROMPT.format(summary=full_summary), num_ctx=16384)
 
+    def make_title(self, summary_md: str) -> str:
+        """Last step of summarizing: a short title for what was said."""
+        if not summary_md.strip():
+            return ""
+        return _clean_title(self._generate(
+            _TITLE_PROMPT.format(summary=summary_md[:12000]), num_ctx=16384))
+
     def extract_entities(self, summary_md: str) -> dict:
         """Knowledge-graph pass: entities + relations from a session's notes.
 
@@ -1061,6 +1101,19 @@ def _layered_summaries(summarizer: Summarizer, transcript: str) -> tuple[str, st
         return "", ""
 
 
+def _ai_title(summarizer: Summarizer, layer3: str, layer2: str) -> str:
+    """Title from the finished summary (one page first). "" on any failure —
+    the old title stays."""
+    src = layer3 or layer2
+    if not src:
+        return ""
+    try:
+        return summarizer.make_title(src)
+    except Exception as e:
+        print(f"[notes] title generation failed ({e})")
+        return ""
+
+
 SUMMARY_FAILED_MARK = "<!-- voice-notes:summary-failed -->"
 
 
@@ -1099,6 +1152,16 @@ def redo_summary(sd: Path, summarizer: "Summarizer") -> tuple[bool, str]:
         return False, getattr(summarizer, "last_error", "") or "no LLM backend reachable"
     if old:
         (sd / f"summary.md.bak-{time.strftime('%Y%m%d-%H%M%S')}").write_text(old)
+    new_title = "" if meta.get("title_manual") else _ai_title(summarizer, layer3, layer2)
+    if new_title:
+        head = re.sub(r"^# .*", lambda _m: f"# {new_title}", head, count=1)
+        meta.setdefault("original_title", title)
+        meta["title"] = title = new_title
+        meta["title_generated"] = True
+        try:
+            (sd / "meta.json").write_text(json.dumps(meta, ensure_ascii=False))
+        except OSError:
+            pass
     (sd / "summary.md").write_text(head + _summary_body(layer2, layer3, language) + "\n")
     try:                                   # notes.md shows the layers too
         records = json.loads((sd / "chunks.json").read_text())
@@ -1299,6 +1362,7 @@ class NotesSession:
         self._lock = threading.Lock()
         self._llm_layer2 = ""
         self._llm_final = ""
+        self._ai_title = ""
 
         self._write_meta()
         self._write_transcript()
@@ -1449,13 +1513,14 @@ class NotesSession:
         print("[notes] Summarizing...")
         self._llm_layer2, self._llm_final = _layered_summaries(
             self.summarizer, transcript)
+        self._ai_title = _ai_title(self.summarizer, self._llm_final, self._llm_layer2)
         self._write_notes()
         body = _summary_body(self._llm_layer2, self._llm_final, self.language) \
             or _failed_summary_body(getattr(self.summarizer, "last_error", ""))
         dur = _fmt_ts(self._consumed / self.sample_rate)
         started = datetime.fromtimestamp(self.started).strftime("%Y-%m-%d %H:%M")
-        head = (f"# Session notes — {started}\n\n"
-                f"_{dur} recorded · mic{' + speakers' if self.system_audio else ''}"
+        head = (f"# {self._ai_title or 'Session notes — ' + started}\n\n"
+                f"_{started} · {dur} recorded · mic{' + speakers' if self.system_audio else ''}"
                 f" · transcribed & summarized locally_\n\n")
         (self.dir / "summary.md").write_text(head + body + "\n")
         self.status = "done"
@@ -1475,6 +1540,8 @@ class NotesSession:
 
     # --- files / views --- #
     def title(self) -> str:
+        if self._ai_title:
+            return self._ai_title
         with self._lock:
             first = self._segments[0][1] if self._segments else ""
         return (first[:60] + "…") if len(first) > 60 else (first or "(no speech yet)")
@@ -1582,6 +1649,7 @@ class ImportSession:
         self.sample_rate = sample_rate
         self.src_path = Path(src_path)
         self.name = title or self.src_path.stem
+        self.original_title = ""
         self.transcribe_segments_fn = transcribe_segments_fn  # audio -> [(s, text)]
         self.summarizer = summarizer
         self.source = source
@@ -1602,6 +1670,13 @@ class ImportSession:
         if resume:
             self._load_chunk_records()
             self._rebuild_segments_from_chunks()
+            try:
+                old_meta = json.loads((self.dir / "meta.json").read_text())
+            except Exception:
+                old_meta = {}
+            self.original_title = old_meta.get("original_title", "")
+            if old_meta.get("title_manual"):
+                self.title_manual = True
             self._processed_until = max(
                 (float(r.get("end", 0.0)) for r in self._chunk_records.values()
                  if r.get("status") == "done"),
@@ -1667,6 +1742,11 @@ class ImportSession:
             print(f"[notes] Summarizing '{self.name}'...")
             self._llm_layer2, self._llm_final = _layered_summaries(
                 self.summarizer, transcript)
+            new_title = ("" if getattr(self, "title_manual", False)
+                         else _ai_title(self.summarizer, self._llm_final, self._llm_layer2))
+            if new_title:
+                self.original_title = self.original_title or self.name
+                self.name = new_title
             self._write_notes()
             body = _summary_body(self._llm_layer2, self._llm_final, self.language) \
                 or _failed_summary_body(getattr(self.summarizer, "last_error", ""))
@@ -1759,6 +1839,9 @@ class ImportSession:
                 total_name="audio",
             ),
             "title": self.name,
+            **({"original_title": self.original_title, "title_generated": True}
+               if self.original_title else {}),
+            **({"title_manual": True} if getattr(self, "title_manual", False) else {}),
             "system_audio": False,
             "source": self.source,
             "source_path": str(self.src_path),
@@ -2836,6 +2919,7 @@ class NotesServer:
             meta = json.loads(meta_p.read_text())
             old = meta.get("title", "")
             meta["title"] = title
+            meta["title_manual"] = True        # AI titles never overwrite this
             meta_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2))
             for name in ("summary.md", "notes.md"):
                 p = target / name
