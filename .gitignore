@@ -42,3 +42,4 @@ app/src-tauri/target/
 # 配布物そのもの。GitHub の 1 ファイル 100 MB 制限も超えるので、
 # リポジトリではなく Releases に置く。release.sh で作り直せる。
 app/dist-release/
+native/systap

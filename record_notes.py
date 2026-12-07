@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -59,6 +60,10 @@ vad_filter = true
 sample_rate = 16000
 # Input device: name substring or numeric index. Empty = system default.
 device = ""
+# macOS: when the system default input is Bluetooth earphones, use the Mac's
+# built-in mic instead (an open Bluetooth mic drops the earphones into
+# low-quality call mode). What plays in the earphones is still recorded.
+avoid_bluetooth_mic = true
 
 [recording]
 # Where session folders are written.
@@ -106,6 +111,26 @@ def load_config() -> dict:
         for key, value in values.items():
             cfg[section].setdefault(key, value)
     return cfg
+
+
+def _builtin_mic_if_default_is_bluetooth() -> str | None:
+    """macOS: name of the built-in mic when the default input is Bluetooth, else None."""
+    try:
+        out = subprocess.run(["system_profiler", "SPAudioDataType", "-json"],
+                             capture_output=True, text=True, timeout=10).stdout
+        items = json.loads(out)["SPAudioDataType"][0]["_items"]
+    except Exception:
+        return None
+    default_bt = any(it.get("coreaudio_default_audio_input_device") == "spaudio_yes"
+                     and "bluetooth" in str(it.get("coreaudio_device_transport", ""))
+                     for it in items)
+    if not default_bt:
+        return None
+    for it in items:
+        if ("builtin" in str(it.get("coreaudio_device_transport", ""))
+                and it.get("coreaudio_device_input")):
+            return it.get("_name")
+    return None
 
 
 class MicRecorder:
@@ -253,6 +278,12 @@ class VoiceNotesApp:
         device_cfg = self.cfg["audio"]["device"]
         if isinstance(device_cfg, str) and device_cfg.isdigit():
             return int(device_cfg)
+        if (device_cfg in ("", None) and sys.platform == "darwin"
+                and self.cfg["audio"].get("avoid_bluetooth_mic", True)):
+            builtin = _builtin_mic_if_default_is_bluetooth()
+            if builtin:
+                print(f"[notes] Default input is Bluetooth — recording the mic from '{builtin}'.")
+                return builtin
         return device_cfg
 
     def ensure_recorder(self) -> bool:

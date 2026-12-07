@@ -82,8 +82,55 @@ class SystemAudioTap:
             return None
         return f"{out}.monitor" if out else None
 
+    @staticmethod
+    def systap_bin() -> str | None:
+        """macOS 14.2+: the Core Audio process-tap helper (native/systap.swift).
+        Captures whatever is playing — speakers or Bluetooth earphones — with
+        no BlackHole and no change to the output device. Built on first use."""
+        here = Path(__file__).resolve().parent
+        src = here / "native" / "systap.swift"
+        for cand in (here / "native" / "systap",
+                     Path.home() / ".cache" / "voice-notes" / "systap"):
+            if cand.exists() and (not src.exists() or cand.stat().st_mtime >= src.stat().st_mtime):
+                return str(cand)
+        if not (src.exists() and shutil.which("swiftc")):
+            return None
+        out = Path.home() / ".cache" / "voice-notes" / "systap"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        print("[notes] Building system-audio helper (once)…", flush=True)
+        r = subprocess.run(["swiftc", "-O", "-o", str(out), str(src)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"[notes] systap build failed: {r.stderr.strip()[-300:]}")
+            return None
+        return str(out)
+
+    def _start_systap(self, on_audio) -> bool:
+        exe = self.systap_bin()
+        if not exe:
+            return False
+        try:
+            self.proc = subprocess.Popen([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            line = self.proc.stderr.readline().decode(errors="replace").strip()
+        except Exception:
+            self.proc = None
+            return False
+        if not line.startswith("rate "):
+            print(f"[notes] System audio tap unavailable: {line or 'no output'}")
+            self.stop()
+            return False
+        src_sr = int(line.split()[1])
+        threading.Thread(target=lambda p=self.proc: p.stderr.read(), daemon=True).start()
+        self._thread = threading.Thread(
+            target=self._reader, args=(on_audio, src_sr), daemon=True)
+        self._thread.start()
+        print("[notes] Speaker/earphone audio via Core Audio tap.")
+        return True
+
     def _start_darwin(self, on_audio) -> bool:
-        """macOS: read a loopback device (BlackHole/Loopback) via sounddevice."""
+        """macOS: Core Audio tap first; else a loopback device (BlackHole/Loopback) via sounddevice."""
+        if self._start_systap(on_audio):
+            return True
         try:
             import sounddevice as sd
         except ImportError:
@@ -146,14 +193,17 @@ class SystemAudioTap:
         self._thread.start()
         return True
 
-    def _reader(self, on_audio):
-        block = int(self.sample_rate * 0.2) * 4  # 0.2 s of float32
+    def _reader(self, on_audio, src_sr: int | None = None):
+        rate = src_sr or self.sample_rate
+        block = int(rate * 0.2) * 4  # 0.2 s of float32
         while self.proc and self.proc.poll() is None:
             data = self.proc.stdout.read(block)
             if not data:
                 break
-            audio = np.frombuffer(data, dtype=np.float32)
+            audio = np.frombuffer(data[: len(data) // 4 * 4], dtype=np.float32)
             self.level = float(np.sqrt(np.mean(np.square(audio), dtype=np.float64)))
+            if src_sr and src_sr != self.sample_rate:
+                audio = _resample(audio, src_sr, self.sample_rate)
             try:
                 on_audio(audio)
             except Exception:
