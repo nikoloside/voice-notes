@@ -68,6 +68,9 @@ class SystemAudioTap:
         self.proc = None
         self._thread = None
         self._sd_stream = None
+        self.device_name = ""        # what we listen to (earphones / speakers / loopback)
+        self.device_rate = 0
+        self._want = False
 
     @staticmethod
     def default_monitor() -> str | None:
@@ -109,23 +112,48 @@ class SystemAudioTap:
         exe = self.systap_bin()
         if not exe:
             return False
+        if not self._launch_systap(exe):
+            return False
+        self._want = True
+        self._thread = threading.Thread(
+            target=self._systap_loop, args=(exe, on_audio), daemon=True)
+        self._thread.start()
+        print(f"[notes] Speaker/earphone audio via Core Audio tap: {self.device_name}")
+        return True
+
+    def _launch_systap(self, exe: str) -> bool:
         try:
-            self.proc = subprocess.Popen([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            line = self.proc.stderr.readline().decode(errors="replace").strip()
+            proc = subprocess.Popen([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            line = proc.stderr.readline().decode(errors="replace").strip()
         except Exception:
-            self.proc = None
             return False
         if not line.startswith("rate "):
             print(f"[notes] System audio tap unavailable: {line or 'no output'}")
-            self.stop()
+            try:
+                proc.terminate()
+            except Exception:
+                pass
             return False
-        src_sr = int(line.split()[1])
-        threading.Thread(target=lambda p=self.proc: p.stderr.read(), daemon=True).start()
-        self._thread = threading.Thread(
-            target=self._reader, args=(on_audio, src_sr), daemon=True)
-        self._thread.start()
-        print("[notes] Speaker/earphone audio via Core Audio tap.")
+        dev = proc.stderr.readline().decode(errors="replace").strip()
+        name, _, rate = (dev[7:] if dev.startswith("device ") else "").partition("\t")
+        self.device_name = name
+        self.device_rate = int(rate) if rate.isdigit() else 0   # 16000 / 24000 = Bluetooth call mode
+        threading.Thread(target=lambda: proc.stderr.read(), daemon=True).start()
+        self.proc = proc
         return True
+
+    def _systap_loop(self, exe: str, on_audio):
+        """Read the helper; when the output device changes (earphones on/off)
+        it exits and we start it again on the new device."""
+        while self._want:
+            self._reader(on_audio)
+            if not self._want:
+                break
+            time.sleep(0.5)
+            if self._launch_systap(exe):
+                print(f"[notes] Output changed — now listening to: {self.device_name}")
+            else:
+                time.sleep(2)
 
     def _start_darwin(self, on_audio) -> bool:
         """macOS: Core Audio tap first; else a loopback device (BlackHole/Loopback) via sounddevice."""
@@ -169,6 +197,7 @@ class SystemAudioTap:
             self._sd_stream = None
             return False
         print(f"[notes] Speaker audio via '{info['name']}'.")
+        self.device_name = info["name"]
         return True
 
     def start(self, on_audio) -> bool:
@@ -211,6 +240,7 @@ class SystemAudioTap:
         self.level = 0.0
 
     def stop(self):
+        self._want = False
         proc, self.proc = self.proc, None
         if proc and proc.poll() is None:
             try:
@@ -1376,6 +1406,8 @@ class NotesSession:
         self.status = "recording"            # recording -> summarizing -> done
         self.level = 0.0                     # mixed level (0..1) for the tray
         self.system_audio = False
+        self.mic_device = ""                 # set by the recorder (shown in the UI)
+        self._mic_lvl = 0.0
 
         self._mic = _StreamBuf()
         self._sys = _StreamBuf()
@@ -1453,6 +1485,7 @@ class NotesSession:
         if n <= 0:
             return
         mic = self._mic.pull(n)
+        self._mic_lvl = float(np.sqrt(np.mean(np.square(mic), dtype=np.float64))) if len(mic) else 0.0
         mixed = mic
         if self._sys_tap:
             sysa = self._sys.pull(n)
@@ -1660,6 +1693,12 @@ class NotesSession:
             ),
             "title": self.title(),
             "system_audio": self.system_audio,
+            "mic_device": self.mic_device,
+            "sys_device": self._sys_tap.device_name if self._sys_tap else "",
+            "sys_call_mode": bool(self._sys_tap and 0 < self._sys_tap.device_rate <= 24000),
+            **({"mic_level": round(min(1.0, self._mic_lvl * 9.0), 3),
+                "sys_level": round(min(1.0, (self._sys_tap.level if self._sys_tap else 0.0) * 9.0), 3)}
+               if self.status == "recording" else {}),
             "source": "live",
             "language": self.language,
         }
@@ -2364,6 +2403,7 @@ h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:26px 0 8px}
 .mut{color:var(--mut);font-size:13px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;
 padding:18px 20px;margin:14px 0}
+.devs{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:6px;font-size:13px}.devs span{display:inline-flex;align-items:center;gap:6px}.meter{display:inline-block;width:70px;height:6px;border-radius:3px;background:rgba(127,127,127,.25);overflow:hidden}.meter i{display:block;height:100%;background:#3a9a6a;transition:width .3s}.devs .warn,.devs span.warn{color:#c0392b;font-weight:600}
 .pill{display:inline-flex;align-items:center;gap:7px;font-size:13px;
 padding:3px 12px;border-radius:99px;border:1px solid var(--line)}
 .dot{width:9px;height:9px;border-radius:50%}
@@ -2457,7 +2497,7 @@ const I18N={
   stopBtn:'■ 停止',resume:'重新转换',redo:'↻ 重做摘要',redoing:'摘要生成中…',couldNotResume:'无法重新转换',
   l1:'原始转写',l2:'全文总结',l3:'一页纸',
   st_recording:'录音中',st_transcribing:'转写中…',st_summarizing:'总结中…',st_done:'完成',st_error:'错误',
-  src_uploaded:'上传',src_memo:'语音备忘录',src_micspk:'麦克风 + 扬声器',src_mic:'麦克风',preparing:'正在准备音频…'},
+  src_uploaded:'上传',src_memo:'语音备忘录',src_micspk:'麦克风 + 扬声器',src_mic:'麦克风',preparing:'正在准备音频…',dev_default:'默认麦克风',dev_nosys:'没在录耳机/扬声器的声音',dev_callmode:'耳机在通话模式（有 App 占用耳机麦克风），其他声音会被压低'},
  ja:{tagline:'録音 / 取り込み → 文字起こし → 全文要約 → 1ページ',graph:'🕸️ ナレッジグラフ',
   start:'● 録音開始',stop:'■ 録音停止',stopping:'■ 停止しています…',addAudio:'音声を追加',upload:'⬆ アップロード',
   memos:'🎤 ボイスメモ',langTitle:'文字起こし言語；Auto は自動判定',
@@ -2471,7 +2511,7 @@ const I18N={
   stopBtn:'■ 停止',resume:'変換を再開',redo:'↻ 要約をやり直す',redoing:'要約中…',couldNotResume:'再開できません',
   l1:'生の文字起こし',l2:'全文要約',l3:'1ページ',
   st_recording:'録音中',st_transcribing:'文字起こし中…',st_summarizing:'要約中…',st_done:'完了',st_error:'エラー',
-  src_uploaded:'アップロード',src_memo:'ボイスメモ',src_micspk:'マイク + スピーカー',src_mic:'マイク',preparing:'音声を準備中…'},
+  src_uploaded:'アップロード',src_memo:'ボイスメモ',src_micspk:'マイク + スピーカー',src_mic:'マイク',preparing:'音声を準備中…',dev_default:'既定のマイク',dev_nosys:'イヤホン・スピーカーの音は録っていません',dev_callmode:'イヤホンが通話モード（ほかのアプリがイヤホンのマイクを使用中）。ほかの音は小さくなります'},
  en:{tagline:'Record / import → transcript → full summary → one page',graph:'🕸️ Knowledge graph',
   start:'● Start recording',stop:'■ Stop recording',stopping:'■ Stopping…',addAudio:'Add audio',upload:'⬆ Upload audio',
   memos:'🎤 Voice Memos',langTitle:'Transcription language; Auto detects each chunk',
@@ -2485,7 +2525,7 @@ const I18N={
   stopBtn:'■ Stop',resume:'Resume conversion',redo:'↻ Redo summary',redoing:'Summarizing…',couldNotResume:'could not resume',
   l1:'Raw transcript',l2:'Full summary',l3:'One page',
   st_recording:'Recording',st_transcribing:'Transcribing…',st_summarizing:'Summarizing…',st_done:'Done',st_error:'Error',
-  src_uploaded:'uploaded',src_memo:'Voice Memo',src_micspk:'mic + speakers',src_mic:'mic',preparing:'Preparing audio…'}
+  src_uploaded:'uploaded',src_memo:'Voice Memo',src_micspk:'mic + speakers',src_mic:'mic',preparing:'Preparing audio…',dev_default:'default mic',dev_nosys:'not recording earphone/speaker audio',dev_callmode:'earphones are in call mode (another app is using their mic); other audio is turned down'}
 };
 function curLang(){let l=localStorage.getItem('vn_lang');if(!l){const n=(navigator.language||'zh').toLowerCase();l=n.startsWith('ja')?'ja':n.startsWith('en')?'en':'zh';}return I18N[l]?l:'zh';}
 function setLang(l){localStorage.setItem('vn_lang',l);if(!localStorage.getItem('vn_transcription_explicit'))localStorage.setItem('vn_transcription_lang',l);location.reload();}
@@ -2679,7 +2719,7 @@ _SESSION_HTML = """<!doctype html><meta charset=utf-8>
 <div class=wrap>
  <div class=row><div>
    <div class=mut><a id=backlink href=/></a></div>
-   <h1 id=title></h1><div class=mut id=sub></div></div>
+   <h1 id=title></h1><div class=mut id=sub></div><div class=devs id=devices style=display:none></div></div>
   <div style="text-align:right">
    <div id=uilang style="margin-bottom:8px"></div>
    <div id=pill class=pill><span class=dot></span><span id=plabel>…</span></div><br>
@@ -2752,6 +2792,14 @@ async function refresh(){
   document.getElementById('sub').textContent=d.started.replace('T',' ')+' · '+d.duration+
     ' · '+(d.source==='upload'?t('src_uploaded'):d.source==='memo'?t('src_memo'):
      d.system_audio?t('src_micspk'):t('src_mic'));
+  const dv=document.getElementById('devices');
+  if(d.source==='live'&&(d.mic_device||d.sys_device||d.status==='recording')){
+    const bar=v=>v==null?'':`<span class=meter><i style="width:${Math.round(Math.min(1,v)*100)}%"></i></span>`;
+    dv.innerHTML=`<span>🎙 ${esc(d.mic_device||t('dev_default'))}${bar(d.mic_level)}</span>`+
+      `<span>🎧 ${d.sys_device?esc(d.sys_device):`<b class=warn>${t('dev_nosys')}</b>`}${bar(d.sys_level)}</span>`+
+      (d.sys_call_mode?`<span class=warn>${t('dev_callmode')}</span>`:'');
+    dv.style.display='';
+  } else dv.style.display='none';
   document.getElementById('progress').innerHTML=progress(d);
   const [cls,lab]=stat(d.status);
   document.getElementById('pill').className='pill '+cls;

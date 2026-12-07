@@ -143,6 +143,11 @@ class MicRecorder:
         self._np = np
         self.sample_rate = sample_rate
         self.device = device
+        try:
+            self.device_name = sd.query_devices(
+                device if device not in ("", None) else None, "input")["name"]
+        except Exception:
+            self.device_name = str(device or "")
         self.tap = None
         self.level = 0.0
         self.stream = sd.InputStream(
@@ -593,6 +598,7 @@ class VoiceNotesApp:
                 target=self.stop_notes_session, daemon=True).start(),
         )
         self.notes_session = session
+        session.mic_device = self.recorder.device_name
         self.recorder.tap = session.feed_mic
         src = "mic + speakers" if session.system_audio else "mic only"
         print(f"[record] Started ({src}) -> {self._notes_url(session)}")
